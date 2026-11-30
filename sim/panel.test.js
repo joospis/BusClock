@@ -103,6 +103,15 @@ test("other direction codes (E/W routes, campus shuttles)", () => {
   assert.deepStrictEqual(P.extractDepartures(json, 30034, "DWN", 0, 8), []);
 });
 
+test("rotationIndex matches buses.h", () => {
+  assert.strictEqual(P.rotationIndex(123456, 1, 5), 0);
+  assert.strictEqual(P.rotationIndex(4999, 3, 5), 0);
+  assert.strictEqual(P.rotationIndex(5000, 3, 5), 1);
+  assert.strictEqual(P.rotationIndex(10000, 3, 5), 2);
+  assert.strictEqual(P.rotationIndex(15000, 3, 5), 0);
+  assert.strictEqual(P.rotationIndex(5000, 2, 0), 1);
+});
+
 test("isNight matches the firmware", () => {
   assert.ok(P.isNight(0, 23, 7));
   assert.ok(!P.isNight(7, 23, 7));

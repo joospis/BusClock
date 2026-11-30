@@ -18,9 +18,13 @@ button.sec{background:#2a2a2a;color:#eee}
 .row{display:flex;gap:8px;align-items:end}.row>*{flex:1}
 .st{font-size:14px;line-height:1.7}.warn{color:#ff6b6b}.ok{color:#5ee27a}
 #msg{margin:10px 0;font-size:14px;min-height:20px}
-.badge{display:inline-block;min-width:28px;padding:2px 6px;border-radius:4px;font-weight:700;text-align:center;font-size:14px}
+.badge{display:inline-block;min-width:28px;padding:2px 6px;border-radius:4px;font-weight:700;text-align:center;font-size:14px;margin-right:4px}
+.bus{border:1px solid #333;border-radius:10px;padding:4px 12px 12px;margin:10px 0}
+.bushead{display:flex;align-items:center;gap:8px;margin-top:8px}.bushead b{flex:1}
+.bushead button{width:auto;padding:6px 10px;font-size:13px}
+.showing{color:#fbb033}
 </style></head><body>
-<h1>BusClock</h1><p class="sub"><span class="badge" id="badge"></span> countdown sign</p>
+<h1>BusClock</h1><p class="sub"><span id="badges"></span>countdown sign</p>
 <fieldset><legend>Status</legend><div class="st" id="status">Loading…</div></fieldset>
 <form id="f">
 <fieldset><legend>Wi-Fi</legend>
@@ -31,16 +35,14 @@ button.sec{background:#2a2a2a;color:#eee}
 <label for="pass">Password</label>
 <input id="pass" name="pass" type="password" placeholder="Leave blank to keep the saved one">
 </fieldset>
-<fieldset><legend>Bus stop</legend>
-<label for="routeSel">Route</label><select id="routeSel"></select>
-<label for="stop">Your stop and direction</label><select id="stop" name="stop"></select>
-<p class="sub" id="stopNote" style="margin:4px 0 0"></p>
-<input type="hidden" id="route" name="route"><input type="hidden" id="rname" name="rname">
-<input type="hidden" id="rcolor" name="rcolor">
-<input type="hidden" id="stopname" name="stopname">
-<label for="walk">Walk to the stop: <b id="walkV"></b> min</label>
-<input type="range" id="walk" name="walk" min="0" max="20">
-<p class="sub" style="margin:4px 0 0">The countdown turns amber when it's time to leave and red when you'd have to run.</p>
+<fieldset><legend>Buses</legend>
+<div id="buses"></div>
+<button type="button" class="sec" id="addBus">+ Add a bus</button>
+<p class="sub" id="busNote" style="margin:6px 0 0"></p>
+<label for="rotate">Switch buses every <b id="rotateV"></b> seconds</label>
+<input type="range" id="rotate" name="rotate" min="3" max="30">
+<p class="sub" style="margin:4px 0 0">Each bus's countdown turns amber when it's time to leave and red when you'd have to run, based on its walk time.</p>
+<input type="hidden" id="busesJson" name="buses">
 </fieldset>
 <fieldset><legend>Display</legend>
 <label for="bri">Brightness: <b id="briV"></b></label><input type="range" id="bri" name="bri" min="1" max="255">
@@ -60,16 +62,21 @@ const $=id=>document.getElementById(id);
 const esc=t=>String(t).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 function opt(sel,v,t){const o=document.createElement('option');o.value=v;o.textContent=t;sel.appendChild(o);}
 for(const s of ['nstart','nend'])for(let h=0;h<24;h++)opt($(s),h,((h%12)||12)+(h<12?' AM':' PM'));
-for(const id of ['walk','bri','nbri'])$(id).oninput=()=>$(id+'V').textContent=$(id).value;
+for(const id of ['rotate','bri','nbri'])$(id).oninput=()=>$(id+'V').textContent=$(id).value;
 // Route and stop lists come straight from PVTA's bus tracker (it allows
 // browser requests), so they only load while this phone is online.
 const PVTA='https://bustracker.pvta.com/InfoPoint/rest/';
-let routes=[];
-// Like the panel: the number is cut out (dark) unless the badge is too dark to show it.
-function showBadge(name,bg){const b=$('badge'),v=parseInt(bg,16)||0,max=Math.max(v>>16,(v>>8)&255,v&255);b.textContent=name;b.style.background='#'+bg;b.style.color=max<64?'#ddd':'#111';}
-function setRoute(id,name,bg){$('route').value=id;$('rname').value=name;$('rcolor').value=bg;showBadge(name,bg);}
-const offlineNote='Route and stop lists load from the PVTA bus tracker while this phone is online. Your saved choice is kept.';
+let routes=null;            // null until loaded (or if PVTA can't be reached)
+const stopCache=new Map();  // route id -> promise of its stops
+let buses=[],maxBuses=4;    // {route,name,color,stop,stopName,walk}
+const offlineNote='Route and stop lists load from the PVTA bus tracker while this phone is online. Saved buses are kept.';
 async function getJson(path){const r=await fetch(PVTA+path);if(!r.ok)throw new Error('HTTP '+r.status);return r.json();}
+// Like the panel: the number is cut out (dark) unless the badge is too dark to show it.
+function badge(name,bg){
+  const b=document.createElement('span'),v=parseInt(bg,16)||0,max=Math.max(v>>16,(v>>8)&255,v&255);
+  b.className='badge';b.textContent=name;b.style.background='#'+bg;b.style.color=max<64?'#ddd':'#111';return b;
+}
+function showBadges(){const h=$('badges');h.innerHTML='';for(const b of buses)h.appendChild(badge(b.name,b.color));}
 // RouteDetails -> stops in route order, minus each direction's last stop (buses end there)
 function routeStops(d){
   const names=new Map((d.Stops||[]).map(s=>[s.StopId,s.Name||'']));
@@ -78,50 +85,71 @@ function routeStops(d){
   rs.forEach((r,i)=>{toward[r.Direction]=names.get(r.StopId);last[r.Direction]=i;});
   return rs.filter((r,i)=>i!==last[r.Direction]&&names.get(r.StopId)).map(r=>({key:r.StopId+':'+r.Direction,name:names.get(r.StopId),toward:toward[r.Direction]}));
 }
-async function loadStops(routeId,sel,selName){
-  $('stop').innerHTML='';opt($('stop'),'','Loading stops…');
-  try{
-    const stops=routeStops(await getJson('RouteDetails/Get/'+routeId));
-    $('stop').innerHTML='';opt($('stop'),'','Choose your stop…');
-    for(const s of stops)opt($('stop'),s.key,s.name+' → '+s.toward);
-    $('stop').value=stops.some(s=>s.key==sel)?sel:'';
-    $('stopNote').textContent='';
-  }catch(e){
-    $('stop').innerHTML='';
-    if(sel)opt($('stop'),sel,selName||sel);else opt($('stop'),'','Choose your stop…');
-    $('stopNote').textContent=offlineNote;
-  }
-  stopChanged();
+function stopsFor(route){
+  if(!stopCache.has(route))stopCache.set(route,getJson('RouteDetails/Get/'+route).then(routeStops).catch(e=>{stopCache.delete(route);throw e;}));
+  return stopCache.get(route);
 }
-function stopChanged(){const o=$('stop').selectedOptions[0];$('stopname').value=o&&o.value?o.textContent.replace(' → ',' toward '):'';}
-$('stop').onchange=stopChanged;
-$('routeSel').onchange=()=>{
-  const r=routes.find(x=>String(x.RouteId)==$('routeSel').value);
-  if(!r)return;
-  setRoute(r.RouteId,r.ShortName,r.Color);
-  loadStops(r.RouteId,'','');
-};
-async function loadRoutes(c){
-  const sel=$('routeSel');
-  sel.innerHTML='';opt(sel,c.route,c.routeName+' (loading routes…)');
+function fillRoutes(sel,b){
+  sel.innerHTML='';
+  if(routes){for(const r of routes)opt(sel,r.RouteId,r.ShortName+' · '+r.LongName);}
+  if(!routes||!routes.some(r=>r.RouteId==b.route))opt(sel,b.route,b.name);
+  sel.value=b.route;
+}
+async function fillStops(sel,b){
+  sel.innerHTML='';opt(sel,'','Loading stops…');
   try{
-    routes=(await getJson('Routes/GetVisibleRoutes')).filter(r=>r.IsVisible!==false).sort((a,b)=>a.SortOrder-b.SortOrder);
+    const stops=await stopsFor(b.route);
+    sel.innerHTML='';opt(sel,'','Choose a stop…');
+    for(const s of stops)opt(sel,s.key,s.name+' → '+s.toward);
+    sel.value=stops.some(s=>s.key==b.stop)?b.stop:'';
+    if(!sel.value){b.stop='';b.stopName='';}
+  }catch(e){
     sel.innerHTML='';
-    for(const r of routes)opt(sel,r.RouteId,r.ShortName+' · '+r.LongName);
-    if(!routes.some(r=>r.RouteId==c.route))opt(sel,c.route,c.routeName);
-    sel.value=c.route;
-  }catch(e){
-    sel.innerHTML='';opt(sel,c.route,c.routeName);
+    if(b.stop)opt(sel,b.stop,b.stopName||b.stop);else opt(sel,'','Choose a stop…');
+    $('busNote').textContent=offlineNote;
   }
-  await loadStops(c.route,c.stop,c.stopName);
 }
+function renderBuses(){
+  const box=$('buses');box.innerHTML='';
+  buses.forEach((b,i)=>{
+    const card=document.createElement('div');card.className='bus';
+    card.innerHTML='<div class="bushead"><span></span><b>Bus '+(i+1)+'</b><button type="button" class="sec">Remove</button></div>'+
+      '<label>Route</label><select class="r"></select><label>Stop and direction</label><select class="s"></select>'+
+      '<label>Walk to the stop: <b class="wv"></b> min</label><input type="range" class="w" min="0" max="20">';
+    const head=card.querySelector('.bushead span'),rs=card.querySelector('.r'),ss=card.querySelector('.s'),w=card.querySelector('.w'),wv=card.querySelector('.wv');
+    head.replaceWith(badge(b.name,b.color));
+    fillRoutes(rs,b);fillStops(ss,b);
+    w.value=b.walk;wv.textContent=b.walk;
+    w.oninput=()=>{b.walk=+w.value;wv.textContent=b.walk;};
+    rs.onchange=()=>{
+      const r=routes&&routes.find(x=>String(x.RouteId)==rs.value);if(!r)return;
+      Object.assign(b,{route:r.RouteId,name:r.ShortName,color:r.Color,stop:'',stopName:''});
+      renderBuses();
+    };
+    ss.onchange=()=>{const o=ss.selectedOptions[0];b.stop=ss.value;b.stopName=b.stop?o.textContent.replace(' → ',' toward '):'';};
+    card.querySelector('.bushead button').onclick=()=>{buses.splice(i,1);renderBuses();};
+    box.appendChild(card);
+  });
+  $('addBus').hidden=buses.length>=maxBuses;
+  showBadges();
+}
+$('addBus').onclick=()=>{
+  // start from the last bus's route: tracking the same route at another stop is common
+  const last=buses[buses.length-1]||{route:30030,name:'30',color:'FBB033',walk:4};
+  buses.push({route:last.route,name:last.name,color:last.color,stop:'',stopName:'',walk:last.walk});
+  renderBuses();
+};
 async function loadConfig(){
   const c=await (await fetch('/api/config')).json();
-  setRoute(c.route,c.routeName,c.routeColor);
+  buses=c.buses;maxBuses=c.maxBuses;
+  $('rotate').min=c.rotateMin;$('rotate').max=c.rotateMax;
   $('ssid').value=c.ssid;
-  for(const k of ['walk','bri','nbri','nstart','nend','driver'])$(k).value=c[k];
-  for(const id of ['walk','bri','nbri'])$(id+'V').textContent=$(id).value;
-  loadRoutes(c);
+  for(const k of ['rotate','bri','nbri','nstart','nend','driver'])$(k).value=c[k];
+  for(const id of ['rotate','bri','nbri'])$(id+'V').textContent=$(id).value;
+  renderBuses();
+  try{routes=(await getJson('Routes/GetVisibleRoutes')).filter(r=>r.IsVisible!==false).sort((a,b)=>a.SortOrder-b.SortOrder);}
+  catch(e){$('busNote').textContent=offlineNote;}
+  renderBuses();
 }
 async function scan(){
   $('ssidSel').innerHTML='<option value="">Scanning…</option>';
@@ -138,22 +166,26 @@ async function status(){
     const s=await (await fetch('/api/status')).json();
     let h='Wi-Fi: '+(s.connected?'<span class=ok>connected to '+esc(s.ssid)+'</span> ('+s.ip+')':'<span class=warn>not connected</span>')+'<br>';
     h+='Time: '+(s.time||'not set yet')+'<br>';
-    h+='Stop: '+(s.stop?'Route '+esc(s.route)+', '+esc(s.stop):'<span class=warn>not chosen</span>')+'<br>';
-    if(s.stop)h+='Next buses: '+(s.next.length?s.next.map(m=>m+' min').join(', '):'none in the next few days')+'<br>';
-    if(s.stop){
-      const age=s.liveAge<0?'':s.liveAge<120?s.liveAge+' s ago':Math.round(s.liveAge/60)+' min ago';
-      h+='Bus tracker: '+(s.liveAge<0?'<span class=warn>no data yet</span>':s.liveAge<=s.maxAge?'<span class=ok>updated '+age+'</span>':'<span class=warn>last update '+age+'</span>');
-      if(s.liveError)h+=' <span class=warn>('+esc(s.liveError)+')</span>';
-    }
+    const age=a=>a<120?a+' s ago':Math.round(a/60)+' min ago';
+    if(!s.buses.length)h+='Buses: <span class=warn>none chosen</span><br>';
+    s.buses.forEach((b,i)=>{
+      h+=badge(b.route,b.color).outerHTML+(i==s.showing&&s.buses.length>1?'<span class=showing>(on screen) </span>':'')+esc(b.stop)+'<br>';
+      h+='&nbsp;&nbsp;Next: '+(b.next.length?b.next.map(m=>m+' min').join(', '):'none listed');
+      h+=' · '+(b.liveAge<0?'<span class=warn>no data yet</span>':b.liveAge<=s.maxAge?'<span class=ok>updated '+age(b.liveAge)+'</span>':'<span class=warn>last update '+age(b.liveAge)+'</span>')+'<br>';
+    });
+    if(s.liveError)h+='<span class=warn>Bus tracker: '+esc(s.liveError)+'</span>';
     $('status').innerHTML=h;
   }catch(e){}
 }
 $('f').onsubmit=async e=>{
   e.preventDefault();
+  const ready=buses.filter(b=>b.stop);
+  if(ready.length<buses.length&&!confirm('Buses without a stop will be removed. Save anyway?'))return;
+  $('busesJson').value=JSON.stringify(ready);
   $('msg').textContent='Saving…';
   try{const r=await fetch('/save',{method:'POST',body:new URLSearchParams(new FormData($('f')))});$('msg').textContent=await r.text();}
   catch(err){$('msg').textContent='Saved. The clock is restarting.';}
-  $('pass').value='';setTimeout(status,1500);
+  $('pass').value='';buses=ready;renderBuses();setTimeout(status,1500);
 };
 $('forget').onclick=async()=>{
   if(!confirm('Forget the saved Wi-Fi network and restart in setup mode?'))return;

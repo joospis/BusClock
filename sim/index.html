@@ -30,6 +30,11 @@
   .btns { display: flex; flex-wrap: wrap; gap: 8px; }
   .btns button { padding: 8px 12px; border-radius: 8px; border: 1px solid #3a3a40; background: #222227; color: var(--text); font: inherit; cursor: pointer; }
   .btns button.on { border-color: var(--accent); color: var(--accent); }
+  .bus { display: grid; grid-template-columns: auto 1fr 1.4fr 72px auto; gap: 8px; align-items: center; margin-bottom: 8px; }
+  .bus .badge { display: inline-block; min-width: 34px; padding: 3px 6px; border-radius: 4px; font-weight: 700; font-size: 13px; text-align: center; }
+  .bus button, #addBus { padding: 8px 10px; border-radius: 8px; border: 1px solid #3a3a40; background: #222227; color: var(--text); font: inherit; cursor: pointer; }
+  .showing { color: var(--accent); }
+  @media (max-width: 560px) { .bus { grid-template-columns: auto 1fr auto; } .bus .s { grid-column: 1 / -1; } .bus .w { grid-column: 1 / 3; } }
   .status { font-size: 13px; color: var(--muted); margin-top: 12px; line-height: 1.7; }
   .ok { color: var(--ok); } .warn { color: var(--warn); }
   [hidden] { display: none !important; }
@@ -50,9 +55,10 @@
   </div>
 
   <section class="card" data-panel="live">
-    <div class="grid">
-      <div><label for="route">Route</label><select id="route"><option>Loading routes…</option></select></div>
-      <div><label for="stop">Stop and direction</label><select id="stop"><option>Loading stops…</option></select></div>
+    <div id="buses"></div>
+    <button id="addBus">+ Add a bus</button>
+    <div class="grid" style="margin-top:12px">
+      <div><label for="rotate">Switch buses every <b id="rotateV">5</b> s</label><input id="rotate" type="range" min="3" max="30" value="5"></div>
       <div><label for="net">Connection</label>
         <select id="net">
           <option value="online">Online</option>
@@ -76,6 +82,7 @@
       <div><label for="clock">Clock</label><input id="clock" type="time" value="16:13"></div>
       <div><label for="mRoute">Route badge (blank = none)</label><input id="mRoute" value="30" maxlength="7"></div>
       <div><label for="mColor">Badge color</label><input id="mColor" type="color" value="#fbb033" style="height:38px;padding:2px"></div>
+      <div><label for="walk">Walk to the stop: <b id="walkV">4</b> min</label><input id="walk" type="range" min="0" max="20" value="4"></div>
       <div><label class="check" style="margin-top:26px"><input type="checkbox" id="hasStop" checked> Stop configured</label></div>
     </div>
   </section>
@@ -91,7 +98,6 @@
 
   <section class="card">
     <div class="grid">
-      <div><label for="walk">Walk to the stop: <b id="walkV">4</b> min</label><input id="walk" type="range" min="0" max="20" value="4"></div>
       <div><label for="bri">Brightness: <b id="briV">128</b></label><input id="bri" type="range" min="1" max="255" value="128"></div>
     </div>
   </section>
@@ -107,10 +113,12 @@ const $ = (id) => document.getElementById(id);
 const DEFAULT_ROUTE = { id: 30030, name: "30", color: "FBB033" };
 const LIVE_BASE = "https://bustracker.pvta.com/InfoPoint/rest/";
 const LIVE_INTERVAL_MS = 30000, LIVE_MAX_AGE_S = 180, TZ = "America/New_York";
-const DEFAULT_STOP = "34:S";
+const DEFAULT_STOP = "34:S", MAX_BUSES = 4;
 
 let tab = "live", screen = "setup";
-const live = { route: DEFAULT_ROUTE, routes: [], stopKey: DEFAULT_STOP, deps: [], fetched: 0, error: "", lastTry: 0, stops: [], wifiDownAt: 0 };
+// Each bus: {route: {id, name, color}, stopKey, walk, deps, fetched, error}
+const newBus = (route = DEFAULT_ROUTE, stopKey = "", walk = 4) => ({ route, stopKey, walk, deps: [], fetched: 0, error: "" });
+const live = { routes: [], buses: [newBus(DEFAULT_ROUTE, DEFAULT_STOP)], lastTry: new Map(), stopCache: new Map(), wifiDownAt: 0 };
 const color565 = (hex) => P.rgb565(P.parseHexColor(hex) ?? 0);
 
 // ---------------------------------------------------------------- drawing
@@ -153,7 +161,6 @@ function nyTime(epochMs) {
 
 function render() {
   frame.clear();
-  const walk = Number($("walk").value);
   if (tab === "screens") {
     if (screen === "setup") P.drawSetupScreen(frame, "BusClock", "192.168.4.1");
     else if (screen === "connecting") P.drawMessage(frame, "JOINING", "WIFI...");
@@ -164,6 +171,7 @@ function render() {
     const [hh, mm] = ($("clock").value || "16:13").split(":").map(Number);
     const dep = [$("m1").value, $("m2").value].filter((v) => v !== "").map((m) => now + Number(m) * 60).sort((a, b) => a - b);
     const age = $("age").value;
+    const walk = Number($("walk").value);
     P.drawMain(frame, P.mainView({ hour: hh, minute: mm, route: $("mRoute").value.trim(),
       routeColor: color565($("mColor").value),
       now, dep, fetched: age === "never" ? 0 : now - Number(age),
@@ -177,10 +185,10 @@ function render() {
       P.drawMessage(frame, "WIFI", "OFFLINE");
     } else {
       const { hour, minute } = nyTime(nowMs);
-      const dep = live.deps.filter((t) => t >= now).slice(0, 2);   // getDepartures()
-      const r = live.route;
-      P.drawMain(frame, P.mainView({ hour, minute, route: r.name, routeColor: color565(r.color),
-        now, dep, fetched: live.fetched, hasStop: !!live.stopKey, walk, maxAge: LIVE_MAX_AGE_S }));
+      const b = live.buses[shownBus()];
+      const dep = b ? b.deps.filter((t) => t >= now).slice(0, 2) : [];   // getDepartures()
+      P.drawMain(frame, P.mainView({ hour, minute, route: b ? b.route.name : "", routeColor: b ? color565(b.route.color) : 0,
+        now, dep, fetched: b ? b.fetched : 0, hasStop: !!(b && b.stopKey), walk: b ? b.walk : 4, maxAge: LIVE_MAX_AGE_S }));
     }
     liveStatus(now);
   }
@@ -205,76 +213,133 @@ function fillSelect(sel, items, value) {
   sel.value = value;
 }
 
+const shownBus = () => P.rotationIndex(Math.floor(performance.now()), live.buses.length, Number($("rotate").value));
+
 async function loadRoutes() {
   try {
     const all = await getJson("Routes/GetVisibleRoutes");
     live.routes = all.filter((r) => r.IsVisible !== false).sort((a, b) => a.SortOrder - b.SortOrder)
       .map((r) => ({ id: r.RouteId, name: r.ShortName, long: r.LongName, color: r.Color }));
-    fillSelect($("route"), live.routes.map((r) => [r.id, r.name + " · " + r.long]), live.route.id);
   } catch (e) {
-    fillSelect($("route"), [[DEFAULT_ROUTE.id, "30 (couldn't load routes: " + e.message + ")"]], DEFAULT_ROUTE.id);
+    live.routes = [];
   }
+  renderBuses();
 }
 
-async function loadStops() {
-  try {
-    live.stops = P.extractStops(await getJson("RouteDetails/Get/" + live.route.id));
-    fillSelect($("stop"), live.stops.map((s) => [s.id + ":" + s.dir, s.name + " → " + s.toward]), live.stopKey);
-    if ($("stop").value !== live.stopKey) setStop($("stop").value);   // saved stop isn't on this route
-  } catch (e) {
-    $("stop").innerHTML = "<option>Couldn't load stops (" + e.message + ")</option>";
-  }
+function stopsFor(routeId) {
+  if (!live.stopCache.has(routeId))
+    live.stopCache.set(routeId, getJson("RouteDetails/Get/" + routeId).then(P.extractStops)
+      .catch((e) => { live.stopCache.delete(routeId); throw e; }));
+  return live.stopCache.get(routeId);
 }
 
-function setStop(key) {
-  live.stopKey = key;
-  live.deps = []; live.fetched = 0; live.error = "";   // old stop's data no longer applies
-  live.lastTry = 0;                                     // fetch the new stop right away
+function badgeEl(route) {
+  const el = document.createElement("span");
+  const bg = P.rgb565(P.parseHexColor(route.color) ?? 0);
+  el.className = "badge";
+  el.textContent = route.name;
+  el.style.background = "#" + route.color;
+  el.style.color = P.badgeTextColor(bg) ? "#ddd" : "#111";   // same rule as the panel
+  return el;
+}
+
+// One row per bus: badge, route, stop, walk minutes, remove.
+function renderBuses() {
+  const box = $("buses");
+  box.innerHTML = "";
+  live.buses.forEach((b, i) => {
+    const row = document.createElement("div");
+    row.className = "bus";
+    const rs = document.createElement("select"), ss = document.createElement("select");
+    const w = document.createElement("input"), rm = document.createElement("button");
+    rs.className = "r"; ss.className = "s"; w.className = "w";
+    rs.setAttribute("aria-label", "Route"); ss.setAttribute("aria-label", "Stop and direction");
+    w.type = "number"; w.min = 0; w.max = 20; w.value = b.walk; w.title = "Walk minutes"; w.setAttribute("aria-label", "Walk minutes");
+    rm.textContent = "Remove";
+    const routes = live.routes.length ? live.routes : [b.route];
+    fillSelect(rs, routes.map((r) => [r.id, r.name + (r.long ? " · " + r.long : "")]), b.route.id);
+    ss.innerHTML = "<option>Loading stops…</option>";
+    stopsFor(b.route.id).then((stops) => {
+      fillSelect(ss, [["", "Choose a stop…"], ...stops.map((s) => [s.id + ":" + s.dir, s.name + " → " + s.toward])], b.stopKey);
+      if (ss.value !== b.stopKey) setStop(b, ss.value);   // stop isn't on this route
+    }).catch((e) => { ss.innerHTML = "<option>Couldn't load stops (" + e.message + ")</option>"; });
+    rs.onchange = () => {
+      const r = live.routes.find((x) => String(x.id) === rs.value);
+      if (!r) return;
+      b.route = r;
+      setStop(b, "");
+      renderBuses();
+    };
+    ss.onchange = () => setStop(b, ss.value);
+    w.oninput = () => { b.walk = Math.max(0, Math.min(20, Number(w.value) || 0)); render(); };
+    rm.onclick = () => { live.buses.splice(i, 1); renderBuses(); render(); };
+    row.append(badgeEl(b.route), rs, ss, w, rm);
+    box.appendChild(row);
+  });
+  $("addBus").hidden = live.buses.length >= MAX_BUSES;
+}
+
+function setStop(b, key) {
+  b.stopKey = key;
+  b.deps = []; b.fetched = 0; b.error = "";   // old stop's data no longer applies
+  const id = key.split(":")[0];
+  if (id) live.lastTry.delete(id);            // fetch the new stop right away
   render();
 }
 
-async function fetchDepartures() {
-  if (!live.stopKey) return;
-  const [id, dir] = live.stopKey.split(":");
-  const key = live.stopKey;
+// One request per stop fills in every bus waiting there, like the firmware.
+async function fetchStop(stopId) {
   try {
-    const json = await getJson("StopDepartures/Get/" + id);
-    if (key !== live.stopKey) return;   // stop or route changed meanwhile
+    const json = await getJson("StopDepartures/Get/" + stopId);
     const now = Math.floor(Date.now() / 1000);
-    live.deps = P.extractDepartures(json, live.route.id, dir, now, 8);
-    live.fetched = now;
-    live.error = "";
+    for (const b of live.buses) {
+      const [id, dir] = b.stopKey.split(":");
+      if (id !== stopId) continue;
+      b.deps = P.extractDepartures(json, b.route.id, dir, now, 8);
+      b.fetched = now;
+      b.error = "";
+    }
   } catch (e) {
-    live.error = e.message || String(e);
+    for (const b of live.buses) if (b.stopKey.split(":")[0] === stopId) b.error = e.message || String(e);
   }
 }
 
+// The simulator asks for each stop every 30 s (the clock shares one 30 s slot
+// between all its stops; see planFetch in src/buses.h).
 function tick() {
-  if (tab === "live" && $("net").value === "online" && Date.now() - live.lastTry >= LIVE_INTERVAL_MS) {
-    live.lastTry = Date.now();
-    fetchDepartures().then(render);
+  if (tab === "live" && $("net").value === "online") {
+    const stops = new Set(live.buses.map((b) => b.stopKey.split(":")[0]).filter(Boolean));
+    for (const id of stops) {
+      if (Date.now() - (live.lastTry.get(id) || 0) < LIVE_INTERVAL_MS) continue;
+      live.lastTry.set(id, Date.now());
+      fetchStop(id).then(render);
+    }
   }
   render();
 }
 
 function liveStatus(now) {
-  const age = live.fetched ? now - live.fetched : -1;
   const fmt = (s) => (s < 120 ? s + " s" : Math.round(s / 60) + " min");
-  let h = "Bus tracker: ";
-  if (age < 0) h += '<span class="warn">no data yet</span>';
-  else if (age <= LIVE_MAX_AGE_S) h += '<span class="ok">updated ' + fmt(age) + " ago</span>";
-  else h += '<span class="warn">last update ' + fmt(age) + " ago (>> dimmed)</span>";
-  if (live.error) h += ' <span class="warn">(' + live.error + ")</span>";
+  const time = (t) => new Date(t * 1000).toLocaleTimeString("en-US", { timeZone: TZ, hour: "numeric", minute: "2-digit" });
+  const shown = shownBus();
+  let h = "";
   const net = $("net").value;
   if (net === "wifi") {
     const left = Math.ceil((10000 - (Date.now() - live.wifiDownAt)) / 1000);
-    h += left > 0 ? " · Wi-Fi down, flashing starts in " + left + " s" : " · Wi-Fi down";
-  } else if (net === "internet") h += " · internet down";
-  const upcoming = live.deps.filter((t) => t >= now);
-  h += "<br>Upcoming: " + (upcoming.length
-    ? upcoming.map((t) => new Date(t * 1000).toLocaleTimeString("en-US", { timeZone: TZ, hour: "numeric", minute: "2-digit" }) + " (" + Math.floor((t - now) / 60) + " min)").join(", ")
-    : "none");
-  if (net === "online") h += "<br>Next request in " + Math.max(0, Math.ceil((LIVE_INTERVAL_MS - (Date.now() - live.lastTry)) / 1000)) + " s";
+    h += left > 0 ? "Wi-Fi down, flashing starts in " + left + " s<br>" : "Wi-Fi down<br>";
+  } else if (net === "internet") h += "Internet down<br>";
+  if (!live.buses.length) h += '<span class="warn">No buses. Add one above.</span>';
+  live.buses.forEach((b, i) => {
+    const age = b.fetched ? now - b.fetched : -1;
+    h += (i === shown && live.buses.length > 1 ? '<span class="showing">▶ </span>' : "") + "<b>" + b.route.name + "</b>: ";
+    if (!b.stopKey) { h += '<span class="warn">choose a stop</span><br>'; return; }
+    if (age < 0) h += '<span class="warn">no data yet</span>';
+    else if (age <= LIVE_MAX_AGE_S) h += '<span class="ok">updated ' + fmt(age) + " ago</span>";
+    else h += '<span class="warn">last update ' + fmt(age) + " ago (>> dimmed)</span>";
+    if (b.error) h += ' <span class="warn">(' + b.error + ")</span>";
+    const up = b.deps.filter((t) => t >= now);
+    h += " · " + (up.length ? up.map((t) => time(t) + " (" + Math.floor((t - now) / 60) + " min)").join(", ") : "none upcoming") + "<br>";
+  });
   $("liveStatus").innerHTML = h;
 }
 
@@ -291,17 +356,14 @@ document.querySelectorAll("#screens button").forEach((b) => (b.onclick = () => {
   document.querySelectorAll("#screens button").forEach((x) => x.classList.toggle("on", x === b));
   render();
 }));
-$("stop").onchange = () => setStop($("stop").value);
-$("route").onchange = () => {
-  const r = live.routes.find((x) => String(x.id) === $("route").value);
-  if (!r) return;
-  live.route = r;
-  live.stopKey = "";
-  setStop("");
-  $("stop").innerHTML = "<option>Loading stops…</option>";
-  loadStops();
+$("addBus").onclick = () => {
+  // start from the last bus's route: tracking the same route at another stop is common
+  const last = live.buses[live.buses.length - 1];
+  live.buses.push(newBus(last ? last.route : DEFAULT_ROUTE, "", last ? last.walk : 4));
+  renderBuses();
+  render();
 };
-for (const id of ["walk", "bri"]) $(id).addEventListener("input", () => { $(id + "V").textContent = $(id).value; render(); });
+for (const id of ["walk", "bri", "rotate"]) $(id).addEventListener("input", () => { $(id + "V").textContent = $(id).value; render(); });
 for (const id of ["m1", "m2", "age", "clock", "hasStop", "mRoute", "mColor"]) $(id).addEventListener("input", render);
 $("net").addEventListener("input", () => {
   if ($("net").value === "wifi") live.wifiDownAt = Date.now();   // the 10 s grace starts now
@@ -309,8 +371,8 @@ $("net").addEventListener("input", () => {
 });
 
 try { const t = localStorage.getItem("busclock-sim-tab"); if (t) document.querySelector(`.tabs [data-tab="${t}"]`)?.click(); } catch (e) {}
+renderBuses();
 loadRoutes();
-loadStops();
 tick();
 setInterval(tick, 500);   // the firmware redraws every 500 ms
 </script>

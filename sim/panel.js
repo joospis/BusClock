@@ -199,6 +199,13 @@
     return "main";
   }
 
+  // buses.h rotationIndex: which bus is on screen at time ms, `seconds` each in turn
+  function rotationIndex(ms, count, seconds) {
+    if (count <= 1) return 0;
+    if (seconds < 1) seconds = 1;
+    return Math.floor(ms / (seconds * 1000)) % count;
+  }
+
   // ---------------------------------------------------------------- live_parse.h
   function parseDate(s) {
     const m = /Date\((-?\d+)/.exec(s || "");
@@ -253,7 +260,7 @@
 
   const api = {
     PANEL_W, PANEL_H, C, Frame, dirMatches, RGB565, rgb565, parseHexColor, badgeWidth, badgeTextColor, textWidth, drawText, drawCentered, urgencyColor, mainView,
-    drawMain, drawSetupScreen, drawMessage, fitScale, isNight, chooseScreen, parseDate, extractDepartures, extractStops, toRGB,
+    drawMain, drawSetupScreen, drawMessage, fitScale, isNight, chooseScreen, rotationIndex, parseDate, extractDepartures, extractStops, toRGB,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.BusPanel = api;
