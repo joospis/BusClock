@@ -31,17 +31,17 @@ pio device monitor       # serial log at 115200
 
 | Panel (HUB75) | ESP32 GPIO | | Panel (HUB75) | ESP32 GPIO |
 |---|---|---|---|---|
-| R1 | 25 | | A | 23 |
-| G1 | 26 | | B | 19 |
-| B1 | 27 | | C | 5 |
-| R2 | 14 | | D | 17 |
-| G2 | 12 | | LAT | 4 |
-| B2 | 13 | | OE | 15 |
-| CLK | 16 | | GND | GND |
+| R1 | 32 | | A | 27 |
+| G1 | 23 | | B | 21 |
+| B1 | 33 | | C | 14 |
+| R2 | 25 | | D | 19 |
+| G2 | 22 | | LAT | 18 |
+| B2 | 26 | | OE | 13 |
+| CLK | 12 | | GND | GND |
 
 E is unused on a 1/16-scan 64×32 panel. Power the panel from the 5 V supply, not the ESP32, and connect supply ground to ESP32 GND. To use different pins, change the `PIN_` lines at the top of the sketch.
 
-GPIO 12 is a boot-strapping pin. If the ESP32 won't boot while the panel is connected, move G2 to another free pin (for example 32) and update `PIN_G2`.
+GPIO 12 (CLK) is a boot-strapping pin. If the ESP32 won't boot while the panel is connected, move CLK to another free pin (for example 4 or 16) and update `PIN_CLK`.
 
 ## 3. Set up
 

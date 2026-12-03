@@ -70,22 +70,22 @@ static_assert(LIVE_INTERVAL_MS >= 30000UL, "Poll PVTA at most every 30 seconds")
 #define LIVE_MAX_AGE_S   180           // after this long without fresh data, dim the >> icon
 #define ROUTE_REFRESH_MS (24UL * 3600 * 1000)  // re-check the route's name and colors daily
 
-// HUB75 wiring (ESP32 GPIO numbers). These are the library's defaults for a
-// classic ESP32 dev board. A 64x32 1/16-scan panel doesn't use the E line.
-#define PIN_R1  25
-#define PIN_G1  26
-#define PIN_B1  27
-#define PIN_R2  14
-#define PIN_G2  12
-#define PIN_B2  13
-#define PIN_A   23
-#define PIN_B   19
-#define PIN_C    5
-#define PIN_D   17
+// HUB75 wiring (ESP32 GPIO numbers). A 64x32 1/16-scan panel doesn't use the
+// E line.
+#define PIN_R1  32
+#define PIN_G1  23
+#define PIN_B1  33
+#define PIN_R2  25
+#define PIN_G2  22
+#define PIN_B2  26
+#define PIN_A   27
+#define PIN_B   21
+#define PIN_C   14
+#define PIN_D   19
 #define PIN_E   -1
-#define PIN_LAT  4
-#define PIN_OE  15
-#define PIN_CLK 16
+#define PIN_LAT 18
+#define PIN_OE  13
+#define PIN_CLK 12
 
 // ------------------------------------------------------------------ state
 MatrixPanel_I2S_DMA* panel = nullptr;
@@ -664,6 +664,9 @@ void setupPanel() {
                                   PIN_A, PIN_B, PIN_C, PIN_D, PIN_E, PIN_LAT, PIN_OE, PIN_CLK};
   HUB75_I2S_CFG mxconfig(PANEL_W, PANEL_H, 1, pins);
   mxconfig.double_buff = true;  // draw off-screen, then flip: no flicker
+  // 8 MHz instead of the library's 10 MHz: with jumper wires, text showed
+  // speckle noise at 10 MHz. Solid fills hide it because the data lines barely toggle.
+  mxconfig.i2sspeed = HUB75_I2S_CFG::HZ_8M;
   if (cfgDriver == 1) mxconfig.driver = HUB75_I2S_CFG::FM6126A;
   else if (cfgDriver == 2) mxconfig.driver = HUB75_I2S_CFG::ICN2038S;
   panel = new MatrixPanel_I2S_DMA(mxconfig);
