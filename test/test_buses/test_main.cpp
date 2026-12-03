@@ -127,73 +127,55 @@ void test_unique_stops() {
   TEST_ASSERT_EQUAL_INT(0, uniqueStops(b, 0, s));
 }
 
-void test_plan_takes_stops_in_turn() {
+void test_round_fetches_every_stop() {
   bool need[4] = {false, false, false, false};
-  int turn = 0, since = 0;
-  int order[6];
-  for (int i = 0; i < 6; i++) {
-    FetchPlan p = planFetch(3, need, 4, &turn, &since);
-    TEST_ASSERT_EQUAL_INT(FetchPlan::DEPARTURES, p.kind);
-    order[i] = p.index;
-  }
-  int expect[6] = {0, 1, 2, 0, 1, 2};
-  TEST_ASSERT_EQUAL_INT_ARRAY(expect, order, 6);
+  FetchRound r = planRound(3, need, 4);
+  TEST_ASSERT_EQUAL_INT(3, r.stopCount);
+  TEST_ASSERT_EQUAL_INT(-1, r.routeBus);
+  TEST_ASSERT_EQUAL_INT(3, r.requests);
 }
 
-void test_plan_refreshes_badges_after_each_full_round() {
-  bool need[3] = {true, false, true};
-  int turn = 0, since = 0;
-  // departures for both stops first, so the panel has data as soon as possible
-  FetchPlan p = planFetch(2, need, 3, &turn, &since);
-  TEST_ASSERT_EQUAL_INT(FetchPlan::DEPARTURES, p.kind); TEST_ASSERT_EQUAL_INT(0, p.index);
-  p = planFetch(2, need, 3, &turn, &since);
-  TEST_ASSERT_EQUAL_INT(FetchPlan::DEPARTURES, p.kind); TEST_ASSERT_EQUAL_INT(1, p.index);
-  p = planFetch(2, need, 3, &turn, &since);
-  TEST_ASSERT_EQUAL_INT(FetchPlan::ROUTE, p.kind); TEST_ASSERT_EQUAL_INT(0, p.index);
-  need[0] = false;
-  p = planFetch(2, need, 3, &turn, &since);
-  TEST_ASSERT_EQUAL_INT(FetchPlan::DEPARTURES, p.kind); TEST_ASSERT_EQUAL_INT(0, p.index);
-  p = planFetch(2, need, 3, &turn, &since);
-  TEST_ASSERT_EQUAL_INT(FetchPlan::DEPARTURES, p.kind); TEST_ASSERT_EQUAL_INT(1, p.index);
-  p = planFetch(2, need, 3, &turn, &since);
-  TEST_ASSERT_EQUAL_INT(FetchPlan::ROUTE, p.kind); TEST_ASSERT_EQUAL_INT(2, p.index);
-  need[2] = false;
-  p = planFetch(2, need, 3, &turn, &since);
-  TEST_ASSERT_EQUAL_INT(FetchPlan::DEPARTURES, p.kind); TEST_ASSERT_EQUAL_INT(0, p.index);
+void test_round_adds_one_badge_at_most() {
+  bool need[3] = {false, true, true};
+  FetchRound r = planRound(2, need, 3);
+  TEST_ASSERT_EQUAL_INT(2, r.stopCount);
+  TEST_ASSERT_EQUAL_INT(1, r.routeBus);   // the first bus that needs one
+  TEST_ASSERT_EQUAL_INT(3, r.requests);
+  need[1] = false;
+  TEST_ASSERT_EQUAL_INT(2, planRound(2, need, 3).routeBus);
 }
 
-void test_plan_with_nothing_to_do() {
+void test_round_with_nothing_to_do() {
   bool need[1] = {false};
-  int turn = 0, since = 0;
-  TEST_ASSERT_EQUAL_INT(FetchPlan::NONE, planFetch(0, need, 0, &turn, &since).kind);
+  TEST_ASSERT_EQUAL_INT(0, planRound(0, need, 0).requests);
   need[0] = true;   // a bus whose stop is unknown can still refresh its badge
-  TEST_ASSERT_EQUAL_INT(FetchPlan::ROUTE, planFetch(0, need, 1, &turn, &since).kind);
+  FetchRound r = planRound(0, need, 1);
+  TEST_ASSERT_EQUAL_INT(1, r.requests);
+  TEST_ASSERT_EQUAL_INT(0, r.routeBus);
 }
 
-void test_plan_survives_shrinking_list() {
-  bool need[4] = {false, false, false, false};
-  int turn = 3, since = 0;   // was on the 4th stop, then buses were removed
-  FetchPlan p = planFetch(2, need, 2, &turn, &since);
-  TEST_ASSERT_EQUAL_INT(FetchPlan::DEPARTURES, p.kind);
-  TEST_ASSERT_TRUE(p.index >= 0 && p.index < 2);
+void test_round_wait_keeps_average_rate() {
+  TEST_ASSERT_EQUAL_UINT32(30000, roundWaitMs(0, 30000));
+  TEST_ASSERT_EQUAL_UINT32(30000, roundWaitMs(1, 30000));
+  TEST_ASSERT_EQUAL_UINT32(120000, roundWaitMs(4, 30000));
 }
 
 // Worst case freshness: 4 buses at 4 different stops, all badges due for a
-// refresh. No stop may wait longer than LIVE_MAX_AGE_S (180 s) between updates.
+// refresh. No stop may wait longer than LIVE_MAX_AGE_S (180 s) between updates,
+// and every badge still gets refreshed.
 void test_worst_case_staleness_under_three_minutes() {
   bool need[4] = {true, true, true, true};
-  int turn = 0, since = 0;
-  int lastSeen[4] = {-1, -1, -1, -1};
-  int worst = 0, routes = 0;
-  for (int slot = 0; slot < 40; slot++) {
-    FetchPlan p = planFetch(4, need, 4, &turn, &since);
-    if (p.kind == FetchPlan::ROUTE) { need[p.index] = false; routes++; continue; }
-    if (lastSeen[p.index] >= 0 && (slot - lastSeen[p.index]) * 30 > worst) worst = (slot - lastSeen[p.index]) * 30;
-    lastSeen[p.index] = slot;
+  uint32_t worst = 0;
+  int routes = 0;
+  for (int round = 0; round < 10; round++) {
+    FetchRound r = planRound(4, need, 4);
+    if (r.routeBus >= 0) { need[r.routeBus] = false; routes++; }
+    uint32_t w = roundWaitMs(r.requests, 30000);
+    if (w > worst) worst = w;
   }
-  TEST_ASSERT_TRUE_MESSAGE(worst <= 180, "a stop went more than 3 minutes without an update");
-  TEST_ASSERT_EQUAL_INT(150, worst);   // 4 stops + 1 badge refresh = 5 slots
-  TEST_ASSERT_EQUAL_INT(4, routes);    // and every badge still got refreshed
+  TEST_ASSERT_TRUE_MESSAGE(worst <= 180000, "a stop went more than 3 minutes without an update");
+  TEST_ASSERT_EQUAL_UINT32(150000, worst);   // 4 stops + 1 badge
+  TEST_ASSERT_EQUAL_INT(4, routes);
 }
 
 int main() {
@@ -207,10 +189,10 @@ int main() {
   RUN_TEST(test_rotation);
   RUN_TEST(test_rotation_gives_each_bus_equal_time);
   RUN_TEST(test_unique_stops);
-  RUN_TEST(test_plan_takes_stops_in_turn);
-  RUN_TEST(test_plan_refreshes_badges_after_each_full_round);
-  RUN_TEST(test_plan_with_nothing_to_do);
-  RUN_TEST(test_plan_survives_shrinking_list);
+  RUN_TEST(test_round_fetches_every_stop);
+  RUN_TEST(test_round_adds_one_badge_at_most);
+  RUN_TEST(test_round_with_nothing_to_do);
+  RUN_TEST(test_round_wait_keeps_average_rate);
   RUN_TEST(test_worst_case_staleness_under_three_minutes);
   return UNITY_END();
 }

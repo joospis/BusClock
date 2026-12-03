@@ -65,8 +65,8 @@
 
 // PVTA InfoPoint (bus tracker)
 #define LIVE_BASE        "https://bustracker.pvta.com/InfoPoint/rest/"
-#define LIVE_INTERVAL_MS 30000UL       // minimum time between requests to PVTA
-static_assert(LIVE_INTERVAL_MS >= 30000UL, "Poll PVTA at most every 30 seconds");
+#define LIVE_INTERVAL_MS 30000UL       // average time per request to PVTA
+static_assert(LIVE_INTERVAL_MS >= 30000UL, "Poll PVTA at most once per 30 seconds on average");
 #define LIVE_MAX_AGE_S   180           // after this long without fresh data, dim the >> icon
 #define ROUTE_REFRESH_MS (24UL * 3600 * 1000)  // re-check the route's name and colors daily
 
@@ -277,16 +277,15 @@ void fetchRoute(int i) {
 }
 
 // Runs on its own so a slow HTTPS request never freezes the clock or setup page.
-// This is the only place that contacts PVTA, and it makes at most one request
-// per LIVE_INTERVAL_MS (30 s), counting failed attempts. planFetch() takes the
-// stops in turn and fits in a badge refresh after each full round.
+// This is the only place that contacts PVTA. Each round fetches every stop back
+// to back (plus at most one badge), then waits LIVE_INTERVAL_MS (30 s) per
+// request made, failed attempts included, so the average load stays the same.
 void liveTask(void*) {
   static BusConfig snap[MAX_BUSES];
-  uint32_t last = 0;
+  uint32_t last = 0, wait = 0;
   bool attempted = false;
-  int turn = 0, depsSinceRoute = 0;
   for (;;) {
-    bool allowed = !attempted || millis() - last >= LIVE_INTERVAL_MS;
+    bool allowed = !attempted || millis() - last >= wait;
     if (allowed && WiFi.status() == WL_CONNECTED && timeValid()) {
       bool needRoute[MAX_BUSES];
       int n;
@@ -299,12 +298,13 @@ void liveTask(void*) {
       portEXIT_CRITICAL(&liveMux);
       uint32_t stops[MAX_BUSES];
       int k = uniqueStops(snap, n, stops);
-      FetchPlan plan = planFetch(k, needRoute, n, &turn, &depsSinceRoute);
-      if (plan.kind != FetchPlan::NONE) {
+      FetchRound round = planRound(k, needRoute, n);
+      if (round.requests > 0) {
         attempted = true;
         last = millis();
-        if (plan.kind == FetchPlan::DEPARTURES) fetchStop(stops[plan.index]);
-        else fetchRoute(plan.index);
+        wait = roundWaitMs(round.requests, LIVE_INTERVAL_MS);
+        for (int i = 0; i < round.stopCount; i++) fetchStop(stops[i]);
+        if (round.routeBus >= 0) fetchRoute(round.routeBus);
       }
     }
     vTaskDelay(pdMS_TO_TICKS(500));
