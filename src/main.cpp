@@ -44,6 +44,7 @@
 #include "live_parse.h"
 #include "logic.h"
 #include "display.h"
+#include "buses.h"
 
 // ------------------------------------------------------------------ settings
 #define AP_SSID      "BusClock"
@@ -51,13 +52,16 @@
 #define TZ_INFO      "EST5EDT,M3.2.0,M11.1.0"  // America/New_York
 #define BOOT_BUTTON  0                 // hold 3 s to open the setup network
 
-// Defaults until a route and stop are chosen on the setup page: Route 30 at
-// Puffton Village Apts, southbound. Route ids are InfoPoint's (30030), not GTFS's.
+// The bus tracked until the setup page saves a list: Route 30 at Puffton
+// Village Apts, southbound. Route ids are InfoPoint's (30030), not GTFS's.
+// (Older firmware stored one bus under the keys these defaults fill in.)
 #define DEFAULT_ROUTE_ID    30030
 #define DEFAULT_ROUTE_NAME  "30"
 #define DEFAULT_ROUTE_COLOR 0xFBB033   // PVTA's orange for Route 30
 #define DEFAULT_STOP        "34:S"     // stop keys are "<StopId>:<N|S>"
 #define DEFAULT_STOP_NAME   "Puffton Village Apts toward Old Belchertown Road"
+#define DEFAULT_WALK        4
+#define DEFAULT_ROTATE_S    5          // seconds each bus stays on screen
 
 // PVTA InfoPoint (bus tracker)
 #define LIVE_BASE        "https://bustracker.pvta.com/InfoPoint/rest/"
@@ -66,22 +70,22 @@ static_assert(LIVE_INTERVAL_MS >= 30000UL, "Poll PVTA at most every 30 seconds")
 #define LIVE_MAX_AGE_S   180           // after this long without fresh data, dim the >> icon
 #define ROUTE_REFRESH_MS (24UL * 3600 * 1000)  // re-check the route's name and colors daily
 
-// HUB75 wiring (ESP32 GPIO numbers). These are the library's defaults for a
-// classic ESP32 dev board. A 64x32 1/16-scan panel doesn't use the E line.
-#define PIN_R1  25
-#define PIN_G1  26
-#define PIN_B1  27
-#define PIN_R2  14
-#define PIN_G2  12
-#define PIN_B2  13
-#define PIN_A   23
-#define PIN_B   19
-#define PIN_C    5
-#define PIN_D   17
+// HUB75 wiring (ESP32 GPIO numbers). A 64x32 1/16-scan panel doesn't use the
+// E line.
+#define PIN_R1  32
+#define PIN_G1  23
+#define PIN_B1  33
+#define PIN_R2  25
+#define PIN_G2  22
+#define PIN_B2  26
+#define PIN_A   27
+#define PIN_B   21
+#define PIN_C   14
+#define PIN_D   19
 #define PIN_E   -1
-#define PIN_LAT  4
-#define PIN_OE  15
-#define PIN_CLK 16
+#define PIN_LAT 18
+#define PIN_OE  13
+#define PIN_CLK 12
 
 // ------------------------------------------------------------------ state
 MatrixPanel_I2S_DMA* panel = nullptr;
@@ -89,65 +93,91 @@ WebServer server(80);
 DNSServer dns;
 Preferences prefs;
 
-String cfgSsid, cfgPass, cfgStop, cfgStopName, cfgRouteName;
-uint32_t cfgRoute = DEFAULT_ROUTE_ID, cfgRouteColor = DEFAULT_ROUTE_COLOR;
-uint8_t cfgWalk = 4, cfgBri = 128, cfgNightBri = 20, cfgNightStart = 23, cfgNightEnd = 7, cfgDriver = 0;
+String cfgSsid, cfgPass;
+uint8_t cfgBri = 128, cfgNightBri = 20, cfgNightStart = 23, cfgNightEnd = 7, cfgDriver = 0;
+uint8_t cfgRotate = DEFAULT_ROTATE_S;
 
-// The chosen route and stop, parsed from the config (guarded by liveMux).
-uint32_t routeId = DEFAULT_ROUTE_ID;
-uint32_t stopId = 0;   // 0 = none chosen
-char stopDir[DIR_LEN] = "S";
+// Everything below marked "guarded" is shared between the fetch task and the
+// web server / display, and only touched inside portENTER_CRITICAL(&liveMux).
+portMUX_TYPE liveMux = portMUX_INITIALIZER_UNLOCKED;
 
-// Route badge as drawn (guarded by liveMux). Starts from the saved config and
-// is refreshed from PVTA daily in case the route's colors change.
-char badgeName[LIVE_ROUTE_NAME_LEN] = DEFAULT_ROUTE_NAME;
-uint16_t badgeColor = 0;
-uint32_t routeLoadedAt = 0;        // millis() of the last successful route refresh, 0 = never
+// The buses being tracked (guarded). Changed only by applyBuses().
+BusConfig buses[MAX_BUSES];
+int busCount = 0;
+uint32_t busesVersion = 0;         // bumped on every change, so a fetch in flight can tell
+
+// Live data for each bus (guarded), same index as buses[].
+struct BusLive {
+  time_t deps[8];
+  int count;
+  time_t fetchedAt;                // last successful fetch (epoch seconds), 0 = never
+  char badgeName[LIVE_ROUTE_NAME_LEN];
+  uint16_t badgeColor;             // starts from the saved color, refreshed from PVTA daily
+  uint32_t routeLoadedAt;          // millis() of the last route refresh, 0 = never
+} busLive[MAX_BUSES];
+char liveError[48] = "";           // last error talking to PVTA (guarded)
 bool timeValid();
 bool apActive = false, forceSetup = false, mdnsStarted = false, wasConnected = false;
 uint32_t staConnectedAt = 0, apStartedAt = 0, lastStaTry = 0, disconnectedSince = 0, bootPressedAt = 0, restartAt = 0;
 uint8_t appliedBri = 0;
 
-// Live data shared between the fetch task and the display (guarded by liveMux)
-portMUX_TYPE liveMux = portMUX_INITIALIZER_UNLOCKED;
-time_t liveDeps[8];
-int liveCount = 0;
-time_t liveFetchedAt = 0;          // last successful fetch (epoch seconds)
-char liveError[48] = "";
-
-String stopKey(uint32_t id, const char* dir) { return String(id) + ':' + dir; }
 
 // ------------------------------------------------------------------ departures
-// Next departures from the last bus tracker response that haven't left yet.
-// *fetched is when that response arrived (0 = never); it's fresh if within LIVE_MAX_AGE_S.
-int getDepartures(time_t now, time_t* out, int maxOut, time_t* fetched) {
+// Next departures for bus i from its last bus tracker response that haven't
+// left yet. *fetched is when that response arrived (0 = never).
+int getDepartures(int i, time_t now, time_t* out, int maxOut, time_t* fetched) {
   time_t l[8];
-  int ln;
+  int ln = 0;
+  *fetched = 0;
   portENTER_CRITICAL(&liveMux);
-  ln = liveCount;
-  memcpy(l, liveDeps, sizeof(time_t) * ln);
-  *fetched = liveFetchedAt;
+  if (i >= 0 && i < busCount) {
+    ln = busLive[i].count;
+    memcpy(l, busLive[i].deps, sizeof(time_t) * ln);
+    *fetched = busLive[i].fetchedAt;
+  }
   portEXIT_CRITICAL(&liveMux);
   int n = 0;
-  for (int i = 0; i < ln && n < maxOut; i++)
-    if (l[i] >= now) out[n++] = l[i];
+  for (int k = 0; k < ln && n < maxOut; k++)
+    if (l[k] >= now) out[n++] = l[k];
   return n;
 }
 
 // "Puffton Village Apts toward Old Belchertown Road" for the status page.
-String stopLabel() {
-  if (!stopId) return "";
-  if (cfgStopName.length()) return cfgStopName;
-  return "Stop " + String(stopId) + " (" + stopDir + ")";
+String stopLabel(const BusConfig& b) {
+  if (b.stopName[0]) return String(b.stopName);
+  return "Stop " + String(b.stopId) + " (" + b.dir + ")";
 }
 
-// Copy the saved route name and colors into the badge.
-void applyRouteBadge() {
+// Replace the bus list. A bus that was already tracked (same route, stop and
+// direction) keeps its live data, so reordering or adding buses loses nothing.
+void applyBuses(const BusConfig* list, int n) {
+  static BusLive next[MAX_BUSES];
   portENTER_CRITICAL(&liveMux);
-  strncpy(badgeName, cfgRouteName.c_str(), sizeof badgeName - 1);
-  badgeName[sizeof badgeName - 1] = 0;
-  badgeColor = rgb565(cfgRouteColor);
+  for (int i = 0; i < n; i++) {
+    int old = -1;
+    for (int j = 0; j < busCount && old < 0; j++)
+      if (buses[j].route == list[i].route && buses[j].stopId == list[i].stopId &&
+          strcmp(buses[j].dir, list[i].dir) == 0) old = j;
+    if (old >= 0) next[i] = busLive[old];
+    else { memset(&next[i], 0, sizeof next[i]); }
+    if (old < 0 || buses[old].color != list[i].color ||   // fresh pick from the setup page
+        strcmp(buses[old].routeName, list[i].routeName) != 0) {
+      memcpy(next[i].badgeName, list[i].routeName, sizeof next[i].badgeName);
+      next[i].badgeColor = rgb565(list[i].color);
+    }
+  }
+  memcpy(buses, list, sizeof(BusConfig) * n);
+  memcpy(busLive, next, sizeof(BusLive) * n);
+  busCount = n;
+  busesVersion++;
   portEXIT_CRITICAL(&liveMux);
+}
+
+int currentBusCount() {
+  portENTER_CRITICAL(&liveMux);
+  int n = busCount;
+  portEXIT_CRITICAL(&liveMux);
+  return n;
 }
 
 void setLiveError(const char* msg) {
@@ -181,78 +211,100 @@ bool fetchJson(const String& path, JsonDocument& filter, JsonDocument& doc) {
   return true;
 }
 
-void fetchDepartures() {
-  uint32_t id, route;
-  char dir[DIR_LEN];
+// One request for a stop fills in every bus that waits there.
+void fetchStop(uint32_t stop) {
+  static BusConfig snap[MAX_BUSES];
+  int n;
+  uint32_t version;
   portENTER_CRITICAL(&liveMux);
-  id = stopId; memcpy(dir, stopDir, DIR_LEN); route = routeId;
+  n = busCount; version = busesVersion;
+  memcpy(snap, buses, sizeof(BusConfig) * n);
   portEXIT_CRITICAL(&liveMux);
-  if (!id) return;
 
   JsonDocument filter, doc;
   live_buildFilter(filter);
-  if (!fetchJson("StopDepartures/Get/" + String(id), filter, doc)) return;
+  if (!fetchJson("StopDepartures/Get/" + String(stop), filter, doc)) return;
 
   time_t now = time(nullptr);
-  time_t found[8];
-  int n = live_extract(doc, route, dir, now, found, 8);
+  static time_t found[MAX_BUSES][8];
+  int count[MAX_BUSES];
+  for (int i = 0; i < n; i++)
+    count[i] = snap[i].stopId == stop ? live_extract(doc, snap[i].route, snap[i].dir, now, found[i], 8) : -1;
   portENTER_CRITICAL(&liveMux);
-  if (id == stopId && strcmp(dir, stopDir) == 0 && route == routeId) {   // ignore if the choice changed meanwhile
-    memcpy(liveDeps, found, sizeof(time_t) * n);
-    liveCount = n;
-    liveFetchedAt = now;
+  if (version == busesVersion) {   // ignore if the list changed meanwhile
+    for (int i = 0; i < n; i++) {
+      if (count[i] < 0) continue;
+      memcpy(busLive[i].deps, found[i], sizeof(time_t) * count[i]);
+      busLive[i].count = count[i];
+      busLive[i].fetchedAt = now;
+    }
     liveError[0] = 0;
   }
   portEXIT_CRITICAL(&liveMux);
 }
 
-// Refresh the badge's name and colors from PVTA (they rarely change).
-void fetchRoute() {
-  uint32_t route;
+// Refresh bus i's badge name and color from PVTA (they rarely change). Every
+// bus on the same route gets the update.
+void fetchRoute(int i) {
+  uint32_t route, version;
   portENTER_CRITICAL(&liveMux);
-  route = routeId;
+  bool ok = i < busCount;
+  route = ok ? buses[i].route : 0;
+  version = busesVersion;
   portEXIT_CRITICAL(&liveMux);
+  if (!ok) return;
 
   JsonDocument filter, doc;
   live_buildRouteFilter(filter);
-  if (!fetchJson("RouteDetails/Get/" + String(route), filter, doc)) return;
+  bool fetched = fetchJson("RouteDetails/Get/" + String(route), filter, doc);
   LiveRoute r;
-  if (!live_extractRoute(doc, &r)) { setLiveError("unknown route"); return; }
+  bool known = fetched && live_extractRoute(doc, &r);
+  if (fetched && !known) setLiveError("unknown route");
   uint32_t bg;
-  bool okBg = parseHexColor(r.color, &bg);
+  bool okBg = known && parseHexColor(r.color, &bg);
   portENTER_CRITICAL(&liveMux);
-  if (route == routeId) {
-    memcpy(badgeName, r.name, sizeof badgeName);
-    if (okBg) badgeColor = rgb565(bg);
-    routeLoadedAt = millis() | 1;
+  if (version == busesVersion) {
+    for (int k = 0; k < busCount; k++) {
+      if (buses[k].route != route) continue;
+      if (known) memcpy(busLive[k].badgeName, r.name, sizeof busLive[k].badgeName);
+      if (okBg) busLive[k].badgeColor = rgb565(bg);
+      // on failure, wait a full refresh period before asking again (the saved badge still shows)
+      busLive[k].routeLoadedAt = millis() | 1;
+    }
   }
   portEXIT_CRITICAL(&liveMux);
-  Serial.printf("Route %s: color %s\n", r.name, r.color);
+  if (known) Serial.printf("Route %s: color %s\n", r.name, r.color);
 }
 
 // Runs on its own so a slow HTTPS request never freezes the clock or setup page.
 // This is the only place that contacts PVTA, and it makes at most one request
-// per LIVE_INTERVAL_MS (30 s), counting failed attempts. When the route badge
-// needs refreshing it takes every other slot, so departures stay current.
+// per LIVE_INTERVAL_MS (30 s), counting failed attempts. planFetch() takes the
+// stops in turn and fits in a badge refresh after each full round.
 void liveTask(void*) {
+  static BusConfig snap[MAX_BUSES];
   uint32_t last = 0;
-  bool attempted = false, lastWasDeps = false;
+  bool attempted = false;
+  int turn = 0, depsSinceRoute = 0;
   for (;;) {
     bool allowed = !attempted || millis() - last >= LIVE_INTERVAL_MS;
     if (allowed && WiFi.status() == WL_CONNECTED && timeValid()) {
-      attempted = true;
-      last = millis();
-      bool needRoute = !routeLoadedAt || millis() - routeLoadedAt > ROUTE_REFRESH_MS;
-      bool haveStop;
+      bool needRoute[MAX_BUSES];
+      int n;
       portENTER_CRITICAL(&liveMux);
-      haveStop = stopId != 0;
+      n = busCount;
+      memcpy(snap, buses, sizeof(BusConfig) * n);
+      uint32_t ms = millis();
+      for (int i = 0; i < n; i++)
+        needRoute[i] = !busLive[i].routeLoadedAt || ms - busLive[i].routeLoadedAt > ROUTE_REFRESH_MS;
       portEXIT_CRITICAL(&liveMux);
-      if (needRoute && (lastWasDeps || !haveStop)) {
-        fetchRoute();
-        lastWasDeps = false;
-      } else {
-        fetchDepartures();
-        lastWasDeps = true;
+      uint32_t stops[MAX_BUSES];
+      int k = uniqueStops(snap, n, stops);
+      FetchPlan plan = planFetch(k, needRoute, n, &turn, &depsSinceRoute);
+      if (plan.kind != FetchPlan::NONE) {
+        attempted = true;
+        last = millis();
+        if (plan.kind == FetchPlan::DEPARTURES) fetchStop(stops[plan.index]);
+        else fetchRoute(plan.index);
       }
     }
     vTaskDelay(pdMS_TO_TICKS(500));
@@ -265,18 +317,28 @@ struct PanelCanvas : Canvas {
   void set(int x, int y, uint16_t c) override { panel->drawPixel(x, y, c); }
 } panelCanvas;
 
+// The bus on screen right now: each gets cfgRotate seconds in turn.
+int shownBus() { return rotationIndex(millis(), currentBusCount(), cfgRotate); }
+
 void drawMainNow(time_t now) {
   struct tm lt;
   localtime_r(&now, &lt);
+  int i = shownBus();
   time_t dep[2], fetched;
-  int n = getDepartures(now, dep, 2, &fetched);
-  char route[LIVE_ROUTE_NAME_LEN];
-  uint16_t bg;
+  int n = getDepartures(i, now, dep, 2, &fetched);
+  char route[LIVE_ROUTE_NAME_LEN] = "";
+  uint16_t bg = 0;
+  int walk = DEFAULT_WALK;
+  bool hasBus;
   portENTER_CRITICAL(&liveMux);
-  memcpy(route, badgeName, sizeof route);
-  bg = badgeColor;
+  hasBus = i < busCount;
+  if (hasBus) {
+    memcpy(route, busLive[i].badgeName, sizeof route);
+    bg = busLive[i].badgeColor;
+    walk = buses[i].walk;
+  }
   portEXIT_CRITICAL(&liveMux);
-  MainInput in = {lt.tm_hour, lt.tm_min, route, bg, now, dep, n, fetched, stopId != 0, cfgWalk, LIVE_MAX_AGE_S};
+  MainInput in = {lt.tm_hour, lt.tm_min, route, bg, now, dep, n, fetched, hasBus, walk, LIVE_MAX_AGE_S};
   drawMain(panelCanvas, mainView(in));
 }
 
@@ -309,37 +371,57 @@ void render() {
 
 // ------------------------------------------------------------------ config
 void loadConfig() {
+  static BusConfig list[MAX_BUSES];
   prefs.begin("busclock", true);
   cfgSsid = prefs.getString("ssid", "");
   cfgPass = prefs.getString("pass", "");
-  cfgStop = prefs.getString("stop", DEFAULT_STOP);
-  cfgStopName = prefs.getString("stopname", cfgStop == DEFAULT_STOP ? DEFAULT_STOP_NAME : "");
-  cfgRoute = prefs.getUInt("route", DEFAULT_ROUTE_ID);
-  cfgRouteName = prefs.getString("rname", DEFAULT_ROUTE_NAME);
-  cfgRouteColor = prefs.getUInt("rcolor", DEFAULT_ROUTE_COLOR);
-  cfgWalk = prefs.getUChar("walk", 4);
+  cfgRotate = prefs.getUChar("rotate", DEFAULT_ROTATE_S);
   cfgBri = prefs.getUChar("bri", 128);
   cfgNightBri = prefs.getUChar("nbri", 20);
   cfgNightStart = prefs.getUChar("nstart", 23);
   cfgNightEnd = prefs.getUChar("nend", 7);
   cfgDriver = prefs.getUChar("driver", 0);
+  String json = prefs.getString("buses", "");
+  int n = json.length() ? parseBusList(json.c_str(), list, MAX_BUSES) : -1;
+  if (n < 0) {
+    // Nothing saved yet, or saved by firmware that tracked a single bus:
+    // start from that bus (or the default one).
+    BusConfig& b = list[0];
+    memset(&b, 0, sizeof b);
+    String stop = prefs.getString("stop", DEFAULT_STOP);
+    b.route = prefs.getUInt("route", DEFAULT_ROUTE_ID);
+    live_copy(b.routeName, prefs.getString("rname", DEFAULT_ROUTE_NAME).c_str(), sizeof b.routeName);
+    b.color = prefs.getUInt("rcolor", DEFAULT_ROUTE_COLOR);
+    live_copy(b.stopName, prefs.getString("stopname", stop == DEFAULT_STOP ? DEFAULT_STOP_NAME : "").c_str(),
+              sizeof b.stopName);
+    b.walk = prefs.getUChar("walk", DEFAULT_WALK);
+    n = parseStopKey(stop.c_str(), &b.stopId, b.dir) ? 1 : 0;   // "34:1" keys become "34:S"
+  }
   prefs.end();
-  if (!parseStopKey(cfgStop.c_str(), &stopId, stopDir)) stopId = 0;
-  else cfgStop = stopKey(stopId, stopDir);   // normalize old "34:1" keys to "34:S"
-  routeId = cfgRoute;
-  applyRouteBadge();
+  if (cfgRotate < ROTATE_MIN_S || cfgRotate > ROTATE_MAX_S) cfgRotate = DEFAULT_ROTATE_S;
+  applyBuses(list, n);
+}
+
+String busesJson() {
+  static BusConfig snap[MAX_BUSES];
+  int n;
+  portENTER_CRITICAL(&liveMux);
+  n = busCount;
+  memcpy(snap, buses, sizeof(BusConfig) * n);
+  portEXIT_CRITICAL(&liveMux);
+  JsonDocument doc;
+  busListJson(snap, n, doc);
+  String s;
+  serializeJson(doc, s);
+  return s;
 }
 
 void saveConfig() {
   prefs.begin("busclock", false);
   prefs.putString("ssid", cfgSsid);
   prefs.putString("pass", cfgPass);
-  prefs.putString("stop", cfgStop);
-  prefs.putString("stopname", cfgStopName);
-  prefs.putUInt("route", cfgRoute);
-  prefs.putString("rname", cfgRouteName);
-  prefs.putUInt("rcolor", cfgRouteColor);
-  prefs.putUChar("walk", cfgWalk);
+  prefs.putString("buses", busesJson());
+  prefs.putUChar("rotate", cfgRotate);
   prefs.putUChar("bri", cfgBri);
   prefs.putUChar("nbri", cfgNightBri);
   prefs.putUChar("nstart", cfgNightStart);
@@ -373,44 +455,49 @@ String hex6(uint32_t rgb) {
 
 void handleConfig() {
   String j = "{\"ssid\":\"" + jsonEscape(cfgSsid) + "\"";
-  j += ",\"route\":" + String(cfgRoute) + ",\"routeName\":\"" + jsonEscape(cfgRouteName) + "\"";
-  j += ",\"routeColor\":\"" + hex6(cfgRouteColor) + "\"";
-  j += ",\"stop\":\"" + jsonEscape(cfgStop) + "\",\"stopName\":\"" + jsonEscape(stopLabel()) + "\"";
-  j += ",\"walk\":" + String(cfgWalk) + ",\"bri\":" + cfgBri + ",\"nbri\":" + cfgNightBri;
+  j += ",\"buses\":" + busesJson() + ",\"maxBuses\":" + String(MAX_BUSES);
+  j += ",\"rotate\":" + String(cfgRotate) + ",\"rotateMin\":" + String(ROTATE_MIN_S) + ",\"rotateMax\":" + String(ROTATE_MAX_S);
+  j += ",\"bri\":" + String(cfgBri) + ",\"nbri\":" + cfgNightBri;
   j += ",\"nstart\":" + String(cfgNightStart) + ",\"nend\":" + cfgNightEnd + ",\"driver\":" + cfgDriver + "}";
   server.send(200, "application/json", j);
 }
 
 void handleStatus() {
+  static BusConfig snap[MAX_BUSES];
   bool connected = WiFi.status() == WL_CONNECTED;
   String j = "{\"connected\":" + String(connected ? "true" : "false");
   j += ",\"ssid\":\"" + jsonEscape(connected ? WiFi.SSID() : cfgSsid) + "\"";
   j += ",\"ip\":\"" + (connected ? WiFi.localIP().toString() : String("")) + "\"";
-  j += ",\"stop\":\"";
-  j += jsonEscape(stopLabel());
-  j += "\",\"time\":\"";
-  String next = "";
-  time_t fetched = 0;
-  if (timeValid()) {
-    time_t now = time(nullptr);
+  j += ",\"time\":\"";
+  bool valid = timeValid();
+  time_t now = time(nullptr);
+  if (valid) {
     struct tm lt;
     localtime_r(&now, &lt);
     char b[32];
     strftime(b, sizeof b, "%a %b %d, %I:%M %p", &lt);
     j += b;
-    time_t dep[3];
-    int n = getDepartures(now, dep, 3, &fetched);
-    for (int i = 0; i < n; i++) { if (i) next += ','; next += String((long)((dep[i] - now) / 60)); }
   }
+  int n;
   char err[48];
   portENTER_CRITICAL(&liveMux);
+  n = busCount;
+  memcpy(snap, buses, sizeof(BusConfig) * n);
   memcpy(err, liveError, sizeof err);
   portEXIT_CRITICAL(&liveMux);
-  j += "\",\"next\":[" + next + "]";
-  j += ",\"liveAge\":" + String(fetched ? (long)(time(nullptr) - fetched) : -1L);
-  j += ",\"maxAge\":" + String(LIVE_MAX_AGE_S);
-  j += ",\"liveError\":\"" + jsonEscape(String(err)) + "\"";
-  j += ",\"route\":\"" + jsonEscape(cfgRouteName) + "\"}";
+  j += "\",\"showing\":" + String(shownBus()) + ",\"buses\":[";
+  for (int i = 0; i < n; i++) {
+    time_t dep[3], fetched = 0;
+    int k = valid ? getDepartures(i, now, dep, 3, &fetched) : 0;
+    String next;
+    for (int d = 0; d < k; d++) { if (d) next += ','; next += String((long)((dep[d] - now) / 60)); }
+    if (i) j += ',';
+    j += "{\"route\":\"" + jsonEscape(snap[i].routeName) + "\",\"color\":\"" + hex6(snap[i].color) + "\"";
+    j += ",\"stop\":\"" + jsonEscape(stopLabel(snap[i])) + "\",\"next\":[" + next + "]";
+    j += ",\"liveAge\":" + String(fetched ? (long)(now - fetched) : -1L) + "}";
+  }
+  j += "],\"maxAge\":" + String(LIVE_MAX_AGE_S);
+  j += ",\"liveError\":\"" + jsonEscape(String(err)) + "\"}";
   server.send(200, "application/json", j);
 }
 
@@ -460,42 +547,15 @@ void handleSave() {
     cfgPass = newPass; wifiChanged = true;                      // same network, new password
   }
 
-  // Route: the page sends PVTA's id, short name and colors together. Ignore it
-  // unless all of them are valid (e.g. the page couldn't reach PVTA).
-  uint32_t newRoute = cfgRoute, rgbBg;
-  String rname = server.arg("rname");
-  long r = server.arg("route").toInt();
-  if (r > 0 && rname.length() > 0 && rname.length() < LIVE_ROUTE_NAME_LEN &&
-      parseHexColor(server.arg("rcolor").c_str(), &rgbBg)) {
-    newRoute = (uint32_t)r;
-    cfgRouteName = rname; cfgRouteColor = rgbBg;
+  // Buses: the page sends the whole list as JSON. Entries that don't parse are
+  // dropped; if the list itself doesn't parse, the saved one stays.
+  if (server.hasArg("buses")) {
+    static BusConfig list[MAX_BUSES];
+    int n = parseBusList(server.arg("buses").c_str(), list, MAX_BUSES);
+    if (n >= 0) applyBuses(list, n);
   }
+  cfgRotate = argByte("rotate", cfgRotate, ROTATE_MIN_S, ROTATE_MAX_S);
 
-  uint32_t newId = 0;
-  char newDir[DIR_LEN] = "S";
-  String newStop = server.arg("stop");
-  if (newStop.length() == 0) { cfgStop = ""; cfgStopName = ""; }
-  else if (parseStopKey(newStop.c_str(), &newId, newDir)) {
-    cfgStop = stopKey(newId, newDir);
-    if (server.hasArg("stopname")) cfgStopName = server.arg("stopname").substring(0, 100);
-  }
-  else { newId = stopId; memcpy(newDir, stopDir, DIR_LEN); }   // malformed: keep the current stop
-  if (cfgStop.length() == 0) newId = 0;
-
-  bool routeChanged = newRoute != cfgRoute;
-  cfgRoute = newRoute;
-  portENTER_CRITICAL(&liveMux);
-  if (newId != stopId || strcmp(newDir, stopDir) != 0 || routeChanged) {
-    liveCount = 0; liveFetchedAt = 0; liveError[0] = 0;   // old data no longer applies
-  }
-  stopId = newId;
-  memcpy(stopDir, newDir, DIR_LEN);
-  routeId = newRoute;
-  if (routeChanged) routeLoadedAt = 0;   // refresh the badge from PVTA soon
-  portEXIT_CRITICAL(&liveMux);
-  applyRouteBadge();
-
-  cfgWalk = argByte("walk", cfgWalk, 0, 30);
   cfgBri = argByte("bri", cfgBri, 1, 255);
   cfgNightBri = argByte("nbri", cfgNightBri, 1, 255);
   cfgNightStart = argByte("nstart", cfgNightStart, 0, 23);
@@ -604,6 +664,9 @@ void setupPanel() {
                                   PIN_A, PIN_B, PIN_C, PIN_D, PIN_E, PIN_LAT, PIN_OE, PIN_CLK};
   HUB75_I2S_CFG mxconfig(PANEL_W, PANEL_H, 1, pins);
   mxconfig.double_buff = true;  // draw off-screen, then flip: no flicker
+  // 8 MHz instead of the library's 10 MHz: with jumper wires, text showed
+  // speckle noise at 10 MHz. Solid fills hide it because the data lines barely toggle.
+  mxconfig.i2sspeed = HUB75_I2S_CFG::HZ_8M;
   if (cfgDriver == 1) mxconfig.driver = HUB75_I2S_CFG::FM6126A;
   else if (cfgDriver == 2) mxconfig.driver = HUB75_I2S_CFG::ICN2038S;
   panel = new MatrixPanel_I2S_DMA(mxconfig);

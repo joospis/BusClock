@@ -1,15 +1,16 @@
 # BusClock: PVTA bus countdown sign
 
-ESP32 + 64×32 P5 HUB75 panel. Shows the time, minutes until the next bus at your stop, and the bus after that, on any PVTA route. A badge in the route's color sits next to the clock, like the orange **30** for Route 30.
+ESP32 + 64×32 P5 HUB75 panel. Shows the time, minutes until the next bus at your stop, and the bus after that, on any PVTA route. A badge in the route's color sits next to the clock, like the orange **30** for Route 30. Track up to 4 buses, each with its own stop and walk time; the panel switches between them every few seconds (you choose how often).
 
-Everything comes from PVTA's bus tracker (`bustracker.pvta.com/InfoPoint/rest/`): departures for your stop (`StopDepartures/Get/<stop>`), and the route's name and colors for the badge (`RouteDetails/Get/<route>`), re-checked daily. The setup page loads the route and stop lists straight from the tracker in your phone's browser. No timetable is stored on the ESP32, so schedule changes show up without re-flashing. The clock makes at most one request every 30 seconds. If the tracker can't be reached, it keeps counting down to the departures it last received and dims the **>>** icon after 3 minutes. Until you choose, it uses Route 30 at Puffton Village Apts, southbound (toward Old Belchertown Rd).
+Everything comes from PVTA's bus tracker (`bustracker.pvta.com/InfoPoint/rest/`): departures for your stop (`StopDepartures/Get/<stop>`), and the route's name and colors for the badge (`RouteDetails/Get/<route>`), re-checked daily. The setup page loads the route and stop lists straight from the tracker in your phone's browser. No timetable is stored on the ESP32, so schedule changes show up without re-flashing. The clock makes at most one request every 30 seconds. Buses at the same stop share a request, and different stops take turns, so with 4 buses at 4 stops each one updates about every 2 minutes. If the tracker can't be reached, it keeps counting down to the departures it last received and dims the **>>** icon after 3 minutes. Until you choose, it uses Route 30 at Puffton Village Apts, southbound (toward Old Belchertown Rd).
 
 ```
 platformio.ini            build, flash and test settings
 src/main.cpp              the firmware: Wi-Fi, web server, fetching, wiring it together
 src/display.h             everything drawn on the panel (pure C++, unit-tested)
 src/live_parse.h          reads the PVTA bus tracker responses (pure C++, unit-tested)
-src/logic.h               stop keys, night window (pure C++, unit-tested)
+src/logic.h               stop keys, colors, night window, which screen to show (pure C++, unit-tested)
+src/buses.h               the bus list, rotation, request scheduling (pure C++, unit-tested)
 src/web_page.h            the setup web page
 test/                     native unit tests (Unity) and captured PVTA responses
 sim/index.html            browser simulator for the panel
@@ -30,28 +31,28 @@ pio device monitor       # serial log at 115200
 
 | Panel (HUB75) | ESP32 GPIO | | Panel (HUB75) | ESP32 GPIO |
 |---|---|---|---|---|
-| R1 | 25 | | A | 23 |
-| G1 | 26 | | B | 19 |
-| B1 | 27 | | C | 5 |
-| R2 | 14 | | D | 17 |
-| G2 | 12 | | LAT | 4 |
-| B2 | 13 | | OE | 15 |
-| CLK | 16 | | GND | GND |
+| R1 | 32 | | A | 27 |
+| G1 | 23 | | B | 21 |
+| B1 | 33 | | C | 14 |
+| R2 | 25 | | D | 19 |
+| G2 | 22 | | LAT | 18 |
+| B2 | 26 | | OE | 13 |
+| CLK | 12 | | GND | GND |
 
 E is unused on a 1/16-scan 64×32 panel. Power the panel from the 5 V supply, not the ESP32, and connect supply ground to ESP32 GND. To use different pins, change the `PIN_` lines at the top of the sketch.
 
-GPIO 12 is a boot-strapping pin. If the ESP32 won't boot while the panel is connected, move G2 to another free pin (for example 32) and update `PIN_G2`.
+GPIO 12 (CLK) is a boot-strapping pin. If the ESP32 won't boot while the panel is connected, move CLK to another free pin (for example 4 or 16) and update `PIN_CLK`.
 
 ## 3. Set up
 
 1. Power on. The panel shows **JOIN WIFI** and the network name **BUSCLOCK**.
 2. On your phone, join the open Wi-Fi network **BusClock** (no password). The setup page opens automatically; if it doesn't, go to http://192.168.4.1.
-3. Choose your home network and enter its password. Set your walk time and brightness, then tap **Save**.
-4. The clock restarts and joins your Wi-Fi. Open **http://busclock.local** from your home network and choose your route, then your stop and direction. The route and stop lists load from the bus tracker in your phone's browser, so the phone needs internet access. On the clock's own setup network they won't load, and your saved choice is kept. Use the same page to change settings later. If that address doesn't resolve on your device, use the IP address shown on the status page.
+3. Choose your home network and enter its password, then tap **Save**.
+4. The clock restarts and joins your Wi-Fi. Open **http://busclock.local** from your home network and set up your buses: for each one, choose the route, the stop and direction, and how many minutes it takes you to walk there. **+ Add a bus** adds another (up to 4), and **Switch buses every … seconds** sets how long each stays on screen. The route and stop lists load from the bus tracker in your phone's browser, so the phone needs internet access. On the clock's own setup network they won't load, and your saved buses are kept. Use the same page to change settings later. If that address doesn't resolve on your device, use the IP address shown on the status page.
 
 Hold the ESP32's **BOOT** button for 3 seconds to reopen the setup network. If your Wi-Fi goes down, the panel alternates between the countdown (4 seconds, using the last departures it received) and **WIFI OFFLINE** (2 seconds). After 10 minutes without Wi-Fi it also reopens the setup network; the panel switches to the setup screen once a phone joins it.
 
-**Colors:** green means you have time, amber means leave now, and red means you'd have to run. The thresholds are based on your walk time. **HR** means the next bus is more than 99 minutes away. **NO BUS** means the bus tracker lists no upcoming buses on your route at your stop (for example, overnight). **NO DATA** means the tracker hasn't been reachable and every bus it last reported has left. **--** means the first response hasn't arrived yet.
+**Colors:** green means you have time, amber means leave now, and red means you'd have to run. The thresholds are based on each bus's walk time. **HR** means the next bus is more than 99 minutes away. **NO BUS** means the bus tracker lists no upcoming buses on your route at your stop (for example, overnight). **NO DATA** means the tracker hasn't been reachable and every bus it last reported has left. **--** means the first response hasn't arrived yet.
 
 Directions come from the tracker as they are: most routes run N/S or E/W, and the UMass campus shuttles (34, 35) use UP/DWN.
 
@@ -69,8 +70,8 @@ The parity check renders every scenario in `tools/parity/scenarios.json` with bo
 
 Open `sim/index.html` in a browser (double-clicking the file works; no server needed). It draws the panel with the same code and colors as the firmware.
 
-- **Live**: real departures from the PVTA bus tracker for any route and stop, with the route badge, polled every 30 seconds like the clock. Set **Connection** to *Internet down* to watch the **>>** dim while the countdown keeps going on cached data, or *Wi-Fi down* to see it alternate with **WIFI OFFLINE**.
+- **Live**: real departures from the PVTA bus tracker for up to 4 buses, each with its own route, stop and walk time, switching on screen like the clock. Each stop is polled every 30 seconds. Set **Connection** to *Internet down* to watch the **>>** dim while the countdown keeps going on cached data, or *Wi-Fi down* to see it alternate with **WIFI OFFLINE**.
 - **Manual**: set the next two buses, data age, clock time and route badge by hand to check colors and edge cases.
 - **Other screens**: Wi-Fi setup, connecting and clock-sync screens.
 
-The walk time and brightness sliders work like the setup page's.
+The brightness slider works like the setup page's.
