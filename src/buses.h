@@ -89,33 +89,26 @@ static inline int uniqueStops(const BusConfig* b, int n, uint32_t* out) {
   return k;
 }
 
-// What to fetch in the next 30 s slot.
-struct FetchPlan {
-  enum { NONE, DEPARTURES, ROUTE } kind;
-  int index;   // DEPARTURES: which unique stop; ROUTE: which bus
+// One round of requests: every stop back to back, so all buses get fresh
+// times together, plus at most one badge refresh (badges are saved with the
+// settings, so they can wait). routeBus is the bus whose badge to refresh, or -1.
+struct FetchRound {
+  int stopCount;
+  int routeBus;
+  int requests;
 };
 
-// Departures take turns stop by stop. A badge refresh only gets a slot after
-// every stop has had its turn, so with up to MAX_BUSES stops no stop waits more
-// than MAX_BUSES + 1 slots (2.5 minutes) between updates. *turn and
-// *depsSinceRoute carry the state from one call to the next (start both at 0).
-static inline FetchPlan planFetch(int stopCount, const bool* needRoute, int busCount,
-                                  int* turn, int* depsSinceRoute) {
-  int need = -1;
-  for (int i = 0; i < busCount && need < 0; i++) if (needRoute[i]) need = i;
-  FetchPlan p;
-  if (need >= 0 && *depsSinceRoute >= stopCount) {
-    p.kind = FetchPlan::ROUTE; p.index = need;
-    *depsSinceRoute = 0;
-    return p;
-  }
-  if (stopCount > 0) {
-    p.kind = FetchPlan::DEPARTURES;
-    p.index = *turn % stopCount;
-    *turn = (*turn + 1) % stopCount;
-    (*depsSinceRoute)++;
-    return p;
-  }
-  p.kind = FetchPlan::NONE; p.index = -1;
-  return p;
+static inline FetchRound planRound(int stopCount, const bool* needRoute, int busCount) {
+  FetchRound r;
+  r.stopCount = stopCount > 0 ? stopCount : 0;
+  r.routeBus = -1;
+  for (int i = 0; i < busCount && r.routeBus < 0; i++) if (needRoute[i]) r.routeBus = i;
+  r.requests = r.stopCount + (r.routeBus >= 0 ? 1 : 0);
+  return r;
+}
+
+// How long to wait after a round before the next one, so the average stays at
+// one request per perRequestMs: 4 stops wait 4 x 30 s = 2 minutes.
+static inline uint32_t roundWaitMs(int requests, uint32_t perRequestMs) {
+  return (uint32_t)(requests > 1 ? requests : 1) * perRequestMs;
 }

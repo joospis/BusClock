@@ -304,8 +304,8 @@ async function fetchStop(stopId) {
   }
 }
 
-// The simulator asks for each stop every 30 s (the clock shares one 30 s slot
-// between all its stops; see planFetch in src/buses.h).
+// The simulator asks for each stop every 30 s (the clock fetches all its stops
+// together, then waits 30 s per request; see planRound in src/buses.h).
 function tick() {
   if (tab === "live" && $("net").value === "online") {
     const stops = new Set(live.buses.map((b) => b.stopKey.split(":")[0]).filter(Boolean));
