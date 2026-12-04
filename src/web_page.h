@@ -39,7 +39,8 @@ button.sec{background:#2a2a2a;color:#eee}
 <div id="buses"></div>
 <button type="button" class="sec" id="addBus">+ Add a bus</button>
 <p class="sub" id="busNote" style="margin:6px 0 0"></p>
-<label for="rotate">Switch buses every <b id="rotateV"></b> seconds</label>
+<p class="sub" style="margin:8px 0 0">With more than one bus, the panel switches to the next when the stop name finishes scrolling.</p>
+<label for="rotate">If a stop name fits without scrolling, switch after <b id="rotateV"></b> seconds</label>
 <input type="range" id="rotate" name="rotate" min="3" max="30">
 <p class="sub" style="margin:4px 0 0">Each bus's countdown turns amber when it's time to leave and red when you'd have to run, based on its walk time.</p>
 <input type="hidden" id="busesJson" name="buses">
@@ -47,6 +48,7 @@ button.sec{background:#2a2a2a;color:#eee}
 <fieldset><legend>Display</legend>
 <label for="bri">Brightness: <b id="briV"></b></label><input type="range" id="bri" name="bri" min="1" max="255">
 <label for="nbri">Night brightness: <b id="nbriV"></b></label><input type="range" id="nbri" name="nbri" min="1" max="255">
+<label for="scroll">Stop name scroll speed: <b id="scrollV"></b> pixels per second</label><input type="range" id="scroll" name="scroll" min="10" max="100">
 <div class="row"><div><label for="nstart">Night starts</label><select id="nstart" name="nstart"></select></div>
 <div><label for="nend">Night ends</label><select id="nend" name="nend"></select></div></div>
 <label for="driver">Panel driver chip (try another if the panel shows noise)</label>
@@ -62,7 +64,7 @@ const $=id=>document.getElementById(id);
 const esc=t=>String(t).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 function opt(sel,v,t){const o=document.createElement('option');o.value=v;o.textContent=t;sel.appendChild(o);}
 for(const s of ['nstart','nend'])for(let h=0;h<24;h++)opt($(s),h,((h%12)||12)+(h<12?' AM':' PM'));
-for(const id of ['rotate','bri','nbri'])$(id).oninput=()=>$(id+'V').textContent=$(id).value;
+for(const id of ['rotate','bri','nbri','scroll'])$(id).oninput=()=>$(id+'V').textContent=$(id).value;
 // Route and stop lists come straight from PVTA's bus tracker (it allows
 // browser requests), so they only load while this phone is online.
 const PVTA='https://bustracker.pvta.com/InfoPoint/rest/';
@@ -143,9 +145,10 @@ async function loadConfig(){
   const c=await (await fetch('/api/config')).json();
   buses=c.buses;maxBuses=c.maxBuses;
   $('rotate').min=c.rotateMin;$('rotate').max=c.rotateMax;
+  $('scroll').min=c.scrollMin;$('scroll').max=c.scrollMax;
   $('ssid').value=c.ssid;
-  for(const k of ['rotate','bri','nbri','nstart','nend','driver'])$(k).value=c[k];
-  for(const id of ['rotate','bri','nbri'])$(id+'V').textContent=$(id).value;
+  for(const k of ['rotate','bri','nbri','scroll','nstart','nend','driver'])$(k).value=c[k];
+  for(const id of ['rotate','bri','nbri','scroll'])$(id+'V').textContent=$(id).value;
   renderBuses();
   try{routes=(await getJson('Routes/GetVisibleRoutes')).filter(r=>r.IsVisible!==false).sort((a,b)=>a.SortOrder-b.SortOrder);}
   catch(e){$('busNote').textContent=offlineNote;}

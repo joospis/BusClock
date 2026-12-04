@@ -103,13 +103,19 @@ test("other direction codes (E/W routes, campus shuttles)", () => {
   assert.deepStrictEqual(P.extractDepartures(json, 30034, "DWN", 0, 8), []);
 });
 
-test("rotationIndex matches buses.h", () => {
-  assert.strictEqual(P.rotationIndex(123456, 1, 5), 0);
-  assert.strictEqual(P.rotationIndex(4999, 3, 5), 0);
-  assert.strictEqual(P.rotationIndex(5000, 3, 5), 1);
-  assert.strictEqual(P.rotationIndex(10000, 3, 5), 2);
-  assert.strictEqual(P.rotationIndex(15000, 3, 5), 0);
-  assert.strictEqual(P.rotationIndex(5000, 2, 0), 1);
+test("rotationStep matches buses.h", () => {
+  const r = { index: 0, since: 0 };
+  assert.strictEqual(P.rotationStep(r, 99999, 1, 5000), false);   // one bus: never switches
+  assert.strictEqual(P.rotationStep(r, 4999, 3, 5000), false);
+  assert.strictEqual(P.rotationStep(r, 5000, 3, 5000), true);
+  assert.deepStrictEqual(r, { index: 1, since: 5000 });
+  assert.strictEqual(P.rotationStep(r, 9000, 3, 3000), true);     // each bus has its own page time
+  assert.strictEqual(r.index, 2);
+  P.rotationStep(r, 12000, 3, 3000);
+  assert.strictEqual(r.index, 0);                                  // wraps around
+  r.index = 5;
+  assert.strictEqual(P.rotationStep(r, 12001, 2, 3000), true);    // list got shorter
+  assert.strictEqual(r.index, 0);
 });
 
 test("isNight matches the firmware", () => {

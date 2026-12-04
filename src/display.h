@@ -10,10 +10,21 @@
 
 #define PANEL_W 64
 #define PANEL_H 32
-#define BADGE_H   11   // route badge: rows 0-10, above the divider on row 12
+// Rows: clock 1-10, divider 12, countdown row 14-24, divider 26, ticker 27-31.
+#define MID_Y     14   // top of the countdown (tall digits, rows 14-24: level with the badge)
+#define BIG_H     11   // countdown digit height
+#define LEFT_PAD   1   // countdown row: space at the left edge
+#define RIGHT_PAD  1   // and before the divider
+#define ROW_GAP    2   // between badge, number and unit
+#define BADGE_H   11   // route badge: rows 14-24
+#define BADGE_Y   14
 #define BADGE_PAD  3   // badge color on each side of the route number
-#define BADGE_GAP  3   // space between the badge and the widest clock
-#define CLOCK_MAX_W 38 // "12:59" at double size
+#define MAX_HOURS  9   // further out than this shows NO BUS, so hours stay one digit
+#define TICKER_Y  27   // scrolling stop name along the bottom
+#define TICKER_LEN 112 // "ESTIMATED DEPARTURE FROM " + a stop name
+#define SCROLL_DEFAULT 40    // ticker speed, px per second (a setting)
+#define SCROLL_MIN     10
+#define SCROLL_MAX    100
 #define BADGE_DARK 0x40 // badge colors whose brightest channel is below this can't show a cut-out
 
 // Colors (from the mockup). LEDs look brighter than a screen; tweak to taste.
@@ -46,6 +57,7 @@ enum Section : uint8_t {
   SEC_CLOCK,                       // one per character: SEC_CLOCK + 0 .. + 4 ("12:59")
   SEC_BIG = SEC_CLOCK + 5, SEC_UNIT, SEC_CHEVRON, SEC_NEXT,
   SEC_LINE1, SEC_LINE2, SEC_LINE3,
+  SEC_TICKER,                      // scrolls every frame, so it never fades
   SEC_COUNT
 };
 
@@ -94,6 +106,24 @@ static inline void drawText(Canvas& cv, int x, int y, const char* s, uint16_t c,
   }
 }
 
+// The countdown's digits: double width, BIG_H (11) rows tall. Each font row is
+// 2 px tall except the middle one, which gets the extra pixel. Same width as
+// drawText at k = 2.
+static inline void drawTall(Canvas& cv, int x, int y, const char* s, uint16_t c) {
+  static const uint8_t ROW_Y[5] = {0, 2, 4, 7, 9}, ROW_H[5] = {2, 2, 3, 2, 2};
+  for (; *s; s++) {
+    char ch = (char)toupper((unsigned char)*s);
+    const char* p = ch ? strchr(FONT_CHARS, ch) : nullptr;
+    int g = p ? (int)(p - FONT_CHARS) : 0;
+    for (int r = 0; r < 5; r++)
+      for (int col = 0; col < 3; col++)
+        if (FONT[g][r] & (4 >> col))
+          for (int dy = 0; dy < ROW_H[r]; dy++)
+            for (int dx = 0; dx < 2; dx++) px(cv, x + col * 2 + dx, y + ROW_Y[r] + dy, c);
+    x += 8;
+  }
+}
+
 static inline void drawCentered(Canvas& cv, int y, const char* s, uint16_t c, int k) {
   drawText(cv, (PANEL_W - textWidth(s, k)) / 2, y, s, c, k);
 }
@@ -127,6 +157,9 @@ struct MainInput {
   bool hasStop;           // a stop is configured
   int walk;               // minutes to walk to the stop
   int maxAge;             // seconds before data counts as stale
+  const char* stopName;   // for the ticker; null or "" for none (zero if left out)
+  uint32_t scrollMs;      // time since this bus came on screen, for the ticker
+  uint16_t msPerPx;       // ticker speed; 0 = SCROLL_DEFAULT
 };
 
 // What the main screen shows (separate from drawing so it's easy to test).
@@ -136,7 +169,40 @@ struct MainView {
   char big[6];  const char* unit;  uint16_t bigColor;   // bottom left
   char next[6]; uint16_t nextColor; uint16_t chevColor; // bottom right
   bool fresh;
+  char ticker[TICKER_LEN]; int tickerX;  // bottom row, "" for none
 };
+
+// Milliseconds per pixel of ticker movement at pxPerS pixels per second.
+static inline uint16_t scrollMsPerPx(int pxPerS) {
+  if (pxPerS < SCROLL_MIN) pxPerS = SCROLL_MIN;
+  if (pxPerS > SCROLL_MAX) pxPerS = SCROLL_MAX;
+  return (uint16_t)(1000 / pxPerS);
+}
+
+// The ticker's text: "ESTIMATED DEPARTURE FROM <stop>". Saved stop names read
+// "<stop> toward <direction>"; the ticker shows just the stop. "" for none.
+static inline void tickerText(char* out, int size, bool hasStop, const char* stopName) {
+  if (!hasStop || !stopName || !stopName[0]) { out[0] = 0; return; }
+  const char* toward = strstr(stopName, " toward ");
+  int len = toward ? (int)(toward - stopName) : (int)strlen(stopName);
+  snprintf(out, size, "ESTIMATED DEPARTURE FROM %.*s", len, stopName);
+}
+
+// How long one pass of a w px wide ticker takes: in from the right edge until
+// it's gone off the left. 0 for text that fits, which doesn't scroll.
+static inline uint32_t tickerPassMs(int w, uint16_t msPerPx) {
+  if (w <= PANEL_W - 2) return 0;
+  return ((uint32_t)w + PANEL_W) * msPerPx;
+}
+
+// Where the ticker's left edge is, ms after its bus came on screen. Text that
+// fits sits still, centered. Longer text comes in from the right edge, scrolls
+// until it's gone off the left, and loops.
+static inline int tickerX(int w, uint32_t ms, uint16_t msPerPx) {
+  if (w <= PANEL_W - 2) return (PANEL_W - w) / 2;
+  if (!msPerPx) msPerPx = scrollMsPerPx(SCROLL_DEFAULT);
+  return PANEL_W - (int)((ms / msPerPx) % ((uint32_t)w + PANEL_W));
+}
 
 static inline MainView mainView(const MainInput& in) {
   MainView v;
@@ -158,8 +224,9 @@ static inline MainView mainView(const MainInput& in) {
     if (m < 100) {
       snprintf(v.big, sizeof v.big, "%ld", m); v.unit = "MIN"; v.bigColor = urgencyColor(m, in.walk);
     } else {
-      long h = (m + 30) / 60; if (h > 99) h = 99;
-      snprintf(v.big, sizeof v.big, "%ld", h); v.unit = "HR"; v.bigColor = C_GREEN;
+      long h = (m + 30) / 60;
+      if (h > MAX_HOURS) { strcpy(v.big, "NO"); v.unit = "BUS"; v.bigColor = C_DIM; }
+      else { snprintf(v.big, sizeof v.big, "%ld", h); v.unit = "HR"; v.bigColor = C_GREEN; }
     }
   }
 
@@ -168,10 +235,17 @@ static inline MainView mainView(const MainInput& in) {
   if (in.hasStop && in.n >= 2) {
     long m2 = (long)(in.dep[1] - in.now) / 60;
     if (m2 < 100) snprintf(v.next, sizeof v.next, "%ldM", m2);
-    else { long h2 = (m2 + 30) / 60; if (h2 > 99) h2 = 99; snprintf(v.next, sizeof v.next, "%ldH", h2); }
+    else {
+      long h2 = (m2 + 30) / 60;
+      if (h2 > MAX_HOURS) strcpy(v.next, "--");
+      else snprintf(v.next, sizeof v.next, "%ldH", h2);
+    }
   } else {
     strcpy(v.next, "--");
   }
+
+  tickerText(v.ticker, sizeof v.ticker, in.hasStop, in.stopName);
+  v.tickerX = tickerX(textWidth(v.ticker, 1), in.scrollMs, in.msPerPx);
   return v;
 }
 
@@ -191,52 +265,73 @@ static inline uint16_t badgeTextColor(uint16_t bg) {
   return brightest < BADGE_DARK ? C_CLOCK : 0;
 }
 
-// Route badge with its left edge at x: filled in the route's color, number cut out.
-static inline void drawBadge(Canvas& cv, int x0, const char* route, uint16_t bg) {
+// Route badge with its top-left corner at (x0, y0): filled in the route's
+// color, number cut out.
+static inline void drawBadge(Canvas& cv, int x0, int y0, const char* route, uint16_t bg) {
   uint16_t fg = badgeTextColor(bg);
   int w = badgeWidth(route);
   for (int y = 0; y < BADGE_H; y++)
-    for (int x = 0; x < w; x++) px(cv, x0 + x, y, bg);
-  drawText(cv, x0 + (w - textWidth(route, 1)) / 2, (BADGE_H - 5) / 2, route, fg, 1);
+    for (int x = 0; x < w; x++) px(cv, x0 + x, y0 + y, bg);
+  drawText(cv, x0 + (w - textWidth(route, 1)) / 2, y0 + (BADGE_H - 5) / 2, route, fg, 1);
 }
 
 static inline void drawMain(Canvas& cv, const MainView& v) {
-  // Top section: rows 0-11, clock 10 px tall with 1 px above and below.
-  // With a route badge, the layout is fixed by the widest clock: badge + gap +
-  // a CLOCK_MAX_W cell, centered, so the margin left of the badge equals the
-  // margin right of the cell and the badge never moves. The time is centered
-  // in its cell.
-  if (v.route[0]) {
-    int bw = badgeWidth(v.route);
-    int x0 = (PANEL_W - (bw + BADGE_GAP + CLOCK_MAX_W)) / 2;
-    int cell = x0 + bw + BADGE_GAP;
-    cv.section = SEC_BADGE;
-    drawBadge(cv, x0, v.route, v.routeColor);
-    drawClock(cv, cell + (CLOCK_MAX_W - textWidth(v.clock, 2)) / 2, 1, v.clock, 2);
-  } else {
-    drawClock(cv, (PANEL_W - textWidth(v.clock, 2)) / 2, 1, v.clock, 2);
-  }
+  // Top section: rows 0-11, the clock centered, 10 px tall with 1 px above and below.
+  drawClock(cv, (PANEL_W - textWidth(v.clock, 2)) / 2, 1, v.clock, 2);
 
   // Dividers
   cv.section = SEC_DIVIDERS;
   for (int x = 0; x < PANEL_W; x++) px(cv, x, 12, C_LINE);
-  for (int y = 13; y < PANEL_H; y++) px(cv, 44, y, C_LINE);
+  for (int y = 13; y < 26; y++) px(cv, 44, y, C_LINE);
+  for (int x = 0; x < PANEL_W; x++) px(cv, x, 26, C_LINE);
 
-  // Bottom left (44 x 19): big number + small label, centered as a group.
-  int gw = textWidth(v.big, 3) + 4 + textWidth(v.unit, 1);
-  int gx = (44 - gw) / 2;
-  cv.section = SEC_BIG;
-  drawText(cv, gx, 15, v.big, v.bigColor, 3);
-  cv.section = SEC_UNIT;
-  drawText(cv, gx + textWidth(v.big, 3) + 4, 25, v.unit, C_LABEL, 1);
+  // Countdown row, left (x 0-43, rows 13-25). The badge sits against the left
+  // edge; what follows is centered in the space between it and the divider:
+  //   [badge] 12 MIN        minutes: MIN, or just M when MIN doesn't fit
+  //   [badge]  2 HR         hours (always one digit, see MAX_HOURS)
+  //   [badge]   NO          other labels (BUS, DATA, STOP): two small lines
+  //             BUS
+  int x = LEFT_PAD;
+  if (v.route[0]) {
+    cv.section = SEC_BADGE;
+    drawBadge(cv, x, BADGE_Y, v.route, v.routeColor);
+    x += badgeWidth(v.route) + ROW_GAP;
+  }
+  bool isMin = strcmp(v.unit, "MIN") == 0, isHr = strcmp(v.unit, "HR") == 0;
+  bool status = !isMin && !isHr && v.unit[0];
+  int room = 44 - RIGHT_PAD - x;
+  int bigW = textWidth(v.big, status ? 1 : 2);
+  const char* unit = v.unit;
+  if (isMin && bigW + ROW_GAP + textWidth(unit, 1) > room) unit = "M";
+  int unitW = textWidth(unit, 1);
+  int cw = status ? (bigW > unitW ? bigW : unitW) : bigW + (unitW ? ROW_GAP + unitW : 0);
+  if (room > cw) x += (room - cw) / 2;
+  if (status) {
+    cv.section = SEC_BIG;
+    drawText(cv, x, BADGE_Y, v.big, v.bigColor, 1);
+    cv.section = SEC_UNIT;
+    drawText(cv, x, BADGE_Y + BADGE_H - 5, unit, C_LABEL, 1);
+  } else {
+    cv.section = SEC_BIG;
+    drawTall(cv, x, MID_Y, v.big, v.bigColor);
+    if (unitW) {
+      cv.section = SEC_UNIT;
+      drawText(cv, x + bigW + ROW_GAP, MID_Y + BIG_H - 5, unit, C_LABEL, 1);
+    }
+  }
 
-  // Bottom right (19 x 19): chevron + the bus after next.
+  // Countdown row, right (19 x 13): chevron over the bus after next, level
+  // with the top and bottom of the badge.
   cv.section = SEC_CHEVRON;
   for (int r = 0; r < 5; r++)
     for (int c = 0; c < 7; c++)
-      if (CHEVRON[r] & (0x40 >> c)) px(cv, 51 + c, 16 + r, v.chevColor);
+      if (CHEVRON[r] & (0x40 >> c)) px(cv, 51 + c, BADGE_Y + r, v.chevColor);
   cv.section = SEC_NEXT;
-  drawText(cv, 45 + (19 - textWidth(v.next, 1)) / 2, 24, v.next, v.nextColor, 1);
+  drawText(cv, 45 + (19 - textWidth(v.next, 1)) / 2, BADGE_Y + BADGE_H - 5, v.next, v.nextColor, 1);
+
+  // Ticker along the bottom.
+  cv.section = SEC_TICKER;
+  drawText(cv, v.tickerX, TICKER_Y, v.ticker, C_NEXT, 1);
   cv.section = SEC_NONE;
 }
 
@@ -320,7 +415,7 @@ static inline uint16_t fadePixel(uint16_t from, uint16_t to, bool changed, uint3
 
 // Which sections differ anywhere between two frames, plus every bus section
 // when the frames are for different buses. Unmarked background (SEC_NONE)
-// never counts, so it can't make the whole screen fade.
+// never counts, so it can't make the whole screen fade, and neither does the ticker.
 static inline void changedSections(const Frame& a, const Frame& b, bool out[SEC_COUNT]) {
   memset(out, 0, SEC_COUNT * sizeof(bool));
   for (int y = 0; y < PANEL_H; y++)
@@ -332,6 +427,20 @@ static inline void changedSections(const Frame& a, const Frame& b, bool out[SEC_
   if (a.page != b.page)   // another bus: its parts fade even if they look the same
     for (int i = 0; i < SEC_COUNT; i++) out[i] = out[i] || busSection((uint8_t)i);
   out[SEC_NONE] = false;
+  out[SEC_TICKER] = false;
+}
+
+// True if anything besides the ticker differs (so a change needs a fade).
+static inline bool needsFade(const Frame& a, const Frame& b) {
+  bool changed[SEC_COUNT];
+  changedSections(a, b, changed);
+  for (int i = 0; i < SEC_COUNT; i++) if (changed[i]) return true;
+  return false;
+}
+
+// Ticker pixels (and the background they scroll over) change at once, never fade.
+static inline bool tickerOnly(uint8_t a, uint8_t b) {
+  return (a == SEC_TICKER || a == SEC_NONE) && (b == SEC_TICKER || b == SEC_NONE);
 }
 
 // Draw the fade from `from` to `to`, t ms in, onto cv.
@@ -340,7 +449,8 @@ static inline void drawFade(Canvas& cv, const Frame& from, const Frame& to, uint
   changedSections(from, to, changed);
   for (int y = 0; y < PANEL_H; y++)
     for (int x = 0; x < PANEL_W; x++) {
-      bool c = from.px[y][x] != to.px[y][x] || changed[from.sec[y][x]] || changed[to.sec[y][x]];
+      uint8_t fs = from.sec[y][x], ts = to.sec[y][x];
+      bool c = !tickerOnly(fs, ts) && (from.px[y][x] != to.px[y][x] || changed[fs] || changed[ts]);
       cv.set(x, y, fadePixel(from.px[y][x], to.px[y][x], c, t, total));
     }
 }

@@ -4,7 +4,8 @@
 // Works as a plain <script> (window.BusPanel) and as a Node module.
 (function (root) {
   "use strict";
-  const PANEL_W = 64, PANEL_H = 32, BADGE_H = 11, BADGE_PAD = 3, BADGE_GAP = 3, CLOCK_MAX_W = 38, BADGE_DARK = 0x40;
+  const PANEL_W = 64, PANEL_H = 32, MID_Y = 14, BIG_H = 11, LEFT_PAD = 1, RIGHT_PAD = 1, ROW_GAP = 2, BADGE_H = 11, BADGE_Y = 14, BADGE_PAD = 3, MAX_HOURS = 9, BADGE_DARK = 0x40;
+  const TICKER_Y = 27, TICKER_LEN = 112, SCROLL_DEFAULT = 40, SCROLL_MIN = 10, SCROLL_MAX = 100;
   const idiv = (a, b) => Math.trunc(a / b);   // C integer division
 
   const RGB565 = (r, g, b) => (((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)) & 0xFFFF;
@@ -74,6 +75,21 @@
     }
   }
 
+  function drawTall(cv, x, y, s, c) {
+    const ROW_Y = [0, 2, 4, 7, 9], ROW_H = [2, 2, 3, 2, 2];
+    for (const raw of s) {
+      const ch = raw >= "a" && raw <= "z" ? raw.toUpperCase() : raw;
+      let g = FONT_CHARS.indexOf(ch);
+      if (g < 0) g = 0;
+      for (let r = 0; r < 5; r++)
+        for (let col = 0; col < 3; col++)
+          if (FONT[g][r] & (4 >> col))
+            for (let dy = 0; dy < ROW_H[r]; dy++)
+              for (let dx = 0; dx < 2; dx++) px(cv, x + col * 2 + dx, y + ROW_Y[r] + dy, c);
+      x += 8;
+    }
+  }
+
   function drawCentered(cv, y, s, c, k) {
     drawText(cv, idiv(PANEL_W - textWidth(s, k), 2), y, s, c, k);
   }
@@ -103,18 +119,45 @@
     else {
       const m = idiv(inp.dep[0] - inp.now, 60);
       if (m < 100) { v.big = String(m); v.unit = "MIN"; v.bigColor = urgencyColor(m, inp.walk); }
-      else { v.big = String(Math.min(idiv(m + 30, 60), 99)); v.unit = "HR"; v.bigColor = C.GREEN; }
+      else {
+        const h = idiv(m + 30, 60);
+        if (h > MAX_HOURS) { v.big = "NO"; v.unit = "BUS"; v.bigColor = C.DIM; }
+        else { v.big = String(h); v.unit = "HR"; v.bigColor = C.GREEN; }
+      }
     }
 
     v.nextColor = C.NEXT;
     v.chevColor = v.fresh ? C.CHEVRON : C.CHEV_OLD;
     if (inp.hasStop && n >= 2) {
       const m2 = idiv(inp.dep[1] - inp.now, 60);
-      v.next = m2 < 100 ? m2 + "M" : Math.min(idiv(m2 + 30, 60), 99) + "H";
+      const h2 = idiv(m2 + 30, 60);
+      v.next = m2 < 100 ? m2 + "M" : h2 > MAX_HOURS ? "--" : h2 + "H";
     } else {
       v.next = "--";
     }
+
+    v.ticker = tickerText(inp.hasStop, inp.stopName);
+    v.tickerX = tickerX(textWidth(v.ticker, 1), inp.scrollMs || 0, inp.msPerPx || 0);
     return v;
+  }
+
+  function scrollMsPerPx(pxPerS) {
+    return idiv(1000, Math.min(SCROLL_MAX, Math.max(SCROLL_MIN, pxPerS)));
+  }
+
+  function tickerText(hasStop, stopName) {
+    const stop = stopName ? stopName.split(" toward ")[0] : "";   // just the stop, not the direction
+    return hasStop && stop ? ("ESTIMATED DEPARTURE FROM " + stop).slice(0, TICKER_LEN - 1) : "";
+  }
+
+  function tickerPassMs(w, msPerPx) {
+    return w <= PANEL_W - 2 ? 0 : (w + PANEL_W) * msPerPx;
+  }
+
+  function tickerX(w, ms, msPerPx) {
+    if (w <= PANEL_W - 2) return idiv(PANEL_W - w, 2);
+    if (!msPerPx) msPerPx = scrollMsPerPx(SCROLL_DEFAULT);
+    return PANEL_W - (Math.floor(ms / msPerPx) % (w + PANEL_W));
   }
 
   function badgeWidth(route) {
@@ -126,36 +169,47 @@
     return Math.max(r, g, b) < BADGE_DARK ? C.CLOCK : 0;
   }
 
-  function drawBadge(cv, x0, route, bg) {
+  function drawBadge(cv, x0, y0, route, bg) {
     const fg = badgeTextColor(bg);
     const w = badgeWidth(route);
     for (let y = 0; y < BADGE_H; y++)
-      for (let x = 0; x < w; x++) px(cv, x0 + x, y, bg);
-    drawText(cv, x0 + idiv(w - textWidth(route, 1), 2), idiv(BADGE_H - 5, 2), route, fg, 1);
+      for (let x = 0; x < w; x++) px(cv, x0 + x, y0 + y, bg);
+    drawText(cv, x0 + idiv(w - textWidth(route, 1), 2), y0 + idiv(BADGE_H - 5, 2), route, fg, 1);
   }
 
   function drawMain(cv, v) {
-    if (v.route) {
-      const bw = badgeWidth(v.route);
-      const x0 = idiv(PANEL_W - (bw + BADGE_GAP + CLOCK_MAX_W), 2);
-      drawBadge(cv, x0, v.route, v.routeColor);
-      const cell = x0 + bw + BADGE_GAP;
-      drawText(cv, cell + idiv(CLOCK_MAX_W - textWidth(v.clock, 2), 2), 1, v.clock, C.CLOCK, 2);
-    } else {
-      drawCentered(cv, 1, v.clock, C.CLOCK, 2);
-    }
+    drawCentered(cv, 1, v.clock, C.CLOCK, 2);
     for (let x = 0; x < PANEL_W; x++) px(cv, x, 12, C.LINE);
-    for (let y = 13; y < PANEL_H; y++) px(cv, 44, y, C.LINE);
+    for (let y = 13; y < 26; y++) px(cv, 44, y, C.LINE);
+    for (let x = 0; x < PANEL_W; x++) px(cv, x, 26, C.LINE);
 
-    const gw = textWidth(v.big, 3) + 4 + textWidth(v.unit, 1);
-    const gx = idiv(44 - gw, 2);
-    drawText(cv, gx, 15, v.big, v.bigColor, 3);
-    drawText(cv, gx + textWidth(v.big, 3) + 4, 25, v.unit, C.LABEL, 1);
+    let x = LEFT_PAD;
+    if (v.route) {
+      drawBadge(cv, x, BADGE_Y, v.route, v.routeColor);
+      x += badgeWidth(v.route) + ROW_GAP;
+    }
+    const isMin = v.unit === "MIN", isHr = v.unit === "HR";
+    const status = !isMin && !isHr && !!v.unit;
+    const room = 44 - RIGHT_PAD - x;
+    const bigW = textWidth(v.big, status ? 1 : 2);
+    const unit = isMin && bigW + ROW_GAP + textWidth(v.unit, 1) > room ? "M" : v.unit;
+    const unitW = textWidth(unit, 1);
+    const cw = status ? Math.max(bigW, unitW) : bigW + (unitW ? ROW_GAP + unitW : 0);
+    if (room > cw) x += idiv(room - cw, 2);
+    if (status) {
+      drawText(cv, x, BADGE_Y, v.big, v.bigColor, 1);
+      drawText(cv, x, BADGE_Y + BADGE_H - 5, unit, C.LABEL, 1);
+    } else {
+      drawTall(cv, x, MID_Y, v.big, v.bigColor);
+      if (unitW) drawText(cv, x + bigW + ROW_GAP, MID_Y + BIG_H - 5, unit, C.LABEL, 1);
+    }
 
     for (let r = 0; r < 5; r++)
       for (let c = 0; c < 7; c++)
-        if (CHEVRON[r] & (0x40 >> c)) px(cv, 51 + c, 16 + r, v.chevColor);
-    drawText(cv, 45 + idiv(19 - textWidth(v.next, 1), 2), 24, v.next, v.nextColor, 1);
+        if (CHEVRON[r] & (0x40 >> c)) px(cv, 51 + c, BADGE_Y + r, v.chevColor);
+    drawText(cv, 45 + idiv(19 - textWidth(v.next, 1), 2), BADGE_Y + BADGE_H - 5, v.next, v.nextColor, 1);
+
+    drawText(cv, v.tickerX, TICKER_Y, v.ticker, C.NEXT, 1);
   }
 
   function fitScale(s) {
@@ -200,10 +254,15 @@
   }
 
   // buses.h rotationIndex: which bus is on screen at time ms, `seconds` each in turn
-  function rotationIndex(ms, count, seconds) {
-    if (count <= 1) return 0;
-    if (seconds < 1) seconds = 1;
-    return Math.floor(ms / (seconds * 1000)) % count;
+  // r = {index, since}; same as rotationStep in buses.h
+  function rotationStep(r, ms, count, pageMs) {
+    if (count <= 1) { r.index = 0; return false; }
+    if (r.index >= count) { r.index = 0; r.since = ms; return true; }
+    if (pageMs < 1000) pageMs = 1000;
+    if (ms - r.since < pageMs) return false;
+    r.index = (r.index + 1) % count;
+    r.since = ms;
+    return true;
   }
 
   // ---------------------------------------------------------------- live_parse.h
@@ -260,7 +319,7 @@
 
   const api = {
     PANEL_W, PANEL_H, C, Frame, dirMatches, RGB565, rgb565, parseHexColor, badgeWidth, badgeTextColor, textWidth, drawText, drawCentered, urgencyColor, mainView,
-    drawMain, drawSetupScreen, drawMessage, fitScale, isNight, chooseScreen, rotationIndex, parseDate, extractDepartures, extractStops, toRGB,
+    drawMain, drawSetupScreen, drawMessage, fitScale, isNight, chooseScreen, rotationStep, tickerX, tickerText, tickerPassMs, scrollMsPerPx, parseDate, extractDepartures, extractStops, toRGB,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.BusPanel = api;
