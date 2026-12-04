@@ -96,7 +96,8 @@ Preferences prefs;
 
 String cfgSsid, cfgPass;
 uint8_t cfgBri = 128, cfgNightBri = 20, cfgNightStart = 23, cfgNightEnd = 7, cfgDriver = 0;
-uint8_t cfgRotate = DEFAULT_ROTATE_S;
+uint8_t cfgRotate = DEFAULT_ROTATE_S;   // seconds per bus when its stop name doesn't scroll
+uint8_t cfgScroll = SCROLL_DEFAULT;     // ticker speed, px per second
 
 // Everything below marked "guarded" is shared between the fetch task and the
 // web server / display, and only touched inside portENTER_CRITICAL(&liveMux).
@@ -320,6 +321,7 @@ Frame shownFrame;       // where the panel is heading (the latest screen)
 Frame fadeFrom;         // what the panel showed when the fade began
 bool fading = false;
 uint32_t fadeStart = 0;
+uint32_t lastFadeStep = 0;   // when drawFadeStep last put a frame on the panel
 
 struct PanelOut : Canvas {
   void set(int x, int y, uint16_t c) override { panel->drawPixel(x, y, c); }
@@ -329,18 +331,31 @@ struct PanelOut : Canvas {
 void drawFadeStep(uint32_t t) {
   drawFade(panelOut, fadeFrom, shownFrame, t, FADE_MS);
   panel->flipDMABuffer();
+  lastFadeStep = millis();
 }
 
 // Show panelCanvas: start a fade if it differs from what's on screen. A screen
 // that changes again mid-fade becomes the new target of the running fade.
+// A change in the ticker alone is shown at once.
 void presentFrame() {
-  if (panelCanvas.sameAs(shownFrame)) return;
+  if (!fading && panelCanvas.sameAs(shownFrame)) return;
+  if (!fading && !needsFade(shownFrame, panelCanvas)) {
+    shownFrame = panelCanvas;
+    fadeFrom = shownFrame;
+    drawFadeStep(FADE_MS);
+    return;
+  }
   if (!fading) {
     fadeFrom = shownFrame;
     fading = true;
     fadeStart = millis();
   }
   shownFrame = panelCanvas;
+  // Put it on the panel now, so the ticker keeps moving on schedule during a
+  // fade instead of waiting for the next fade step.
+  uint32_t t = millis() - fadeStart;
+  drawFadeStep(t < FADE_MS ? t : FADE_MS);
+  if (t >= FADE_MS) fading = false;
 }
 
 // Show panelCanvas at once, with no fade (used before the main loop runs).
@@ -351,8 +366,25 @@ void presentNow() {
   drawFadeStep(FADE_MS);
 }
 
-// The bus on screen right now: each gets cfgRotate seconds in turn.
-int shownBus() { return rotationIndex(millis(), currentBusCount(), cfgRotate); }
+// The bus on screen right now. Each stays for one pass of its ticker (or
+// cfgRotate seconds if its stop name fits without scrolling); see rotationStep.
+Rotation rotation = {0, 0};
+uint32_t frameMs = 0;   // when the frame being drawn is due (see loop)
+int shownBus() { return rotation.index; }
+
+// How long bus i stays on screen: one pass of its ticker.
+uint32_t pageMs(int i) {
+  static char stopName[STOP_NAME_LEN];
+  static char text[TICKER_LEN];
+  bool ok;
+  portENTER_CRITICAL(&liveMux);
+  ok = i < busCount;
+  if (ok) memcpy(stopName, buses[i].stopName, sizeof stopName);
+  portEXIT_CRITICAL(&liveMux);
+  tickerText(text, sizeof text, ok, ok ? stopName : nullptr);
+  uint32_t pass = tickerPassMs(textWidth(text, 1), scrollMsPerPx(cfgScroll));
+  return pass ? pass : cfgRotate * 1000UL;
+}
 
 void drawMainNow(time_t now) {
   struct tm lt;
@@ -361,18 +393,24 @@ void drawMainNow(time_t now) {
   time_t dep[2], fetched;
   int n = getDepartures(i, now, dep, 2, &fetched);
   char route[LIVE_ROUTE_NAME_LEN] = "";
+  static char stopName[STOP_NAME_LEN];
   uint16_t bg = 0;
   int walk = DEFAULT_WALK;
   bool hasBus;
   portENTER_CRITICAL(&liveMux);
   hasBus = i < busCount;
+  stopName[0] = 0;
   if (hasBus) {
     memcpy(route, busLive[i].badgeName, sizeof route);
+    memcpy(stopName, buses[i].stopName, sizeof stopName);
     bg = busLive[i].badgeColor;
     walk = buses[i].walk;
   }
   portEXIT_CRITICAL(&liveMux);
   MainInput in = {lt.tm_hour, lt.tm_min, route, bg, now, dep, n, fetched, hasBus, walk, LIVE_MAX_AGE_S};
+  in.stopName = stopName;
+  in.scrollMs = frameMs - rotation.since;
+  in.msPerPx = scrollMsPerPx(cfgScroll);
   drawMain(panelCanvas, mainView(in));
 }
 
@@ -397,6 +435,7 @@ void render() {
     case SCREEN_SETTING_CLOCK: drawMessage(panelCanvas, "SETTING", "CLOCK..."); break;
     case SCREEN_WIFI_OFFLINE:  drawMessage(panelCanvas, "WIFI", "OFFLINE"); break;
     case SCREEN_MAIN:
+      rotationStep(&rotation, frameMs, currentBusCount(), pageMs(rotation.index));
       panelCanvas.page = (uint8_t)(1 + shownBus());   // a new bus fades its parts even if they match
       drawMainNow(time(nullptr));
       break;
@@ -413,6 +452,7 @@ void loadConfig() {
   cfgSsid = prefs.getString("ssid", "");
   cfgPass = prefs.getString("pass", "");
   cfgRotate = prefs.getUChar("rotate", DEFAULT_ROTATE_S);
+  cfgScroll = prefs.getUChar("scroll", SCROLL_DEFAULT);
   cfgBri = prefs.getUChar("bri", 128);
   cfgNightBri = prefs.getUChar("nbri", 20);
   cfgNightStart = prefs.getUChar("nstart", 23);
@@ -436,6 +476,7 @@ void loadConfig() {
   }
   prefs.end();
   if (cfgRotate < ROTATE_MIN_S || cfgRotate > ROTATE_MAX_S) cfgRotate = DEFAULT_ROTATE_S;
+  if (cfgScroll < SCROLL_MIN || cfgScroll > SCROLL_MAX) cfgScroll = SCROLL_DEFAULT;
   applyBuses(list, n);
 }
 
@@ -459,6 +500,7 @@ void saveConfig() {
   prefs.putString("pass", cfgPass);
   prefs.putString("buses", busesJson());
   prefs.putUChar("rotate", cfgRotate);
+  prefs.putUChar("scroll", cfgScroll);
   prefs.putUChar("bri", cfgBri);
   prefs.putUChar("nbri", cfgNightBri);
   prefs.putUChar("nstart", cfgNightStart);
@@ -494,6 +536,7 @@ void handleConfig() {
   String j = "{\"ssid\":\"" + jsonEscape(cfgSsid) + "\"";
   j += ",\"buses\":" + busesJson() + ",\"maxBuses\":" + String(MAX_BUSES);
   j += ",\"rotate\":" + String(cfgRotate) + ",\"rotateMin\":" + String(ROTATE_MIN_S) + ",\"rotateMax\":" + String(ROTATE_MAX_S);
+  j += ",\"scroll\":" + String(cfgScroll) + ",\"scrollMin\":" + String(SCROLL_MIN) + ",\"scrollMax\":" + String(SCROLL_MAX);
   j += ",\"bri\":" + String(cfgBri) + ",\"nbri\":" + cfgNightBri;
   j += ",\"nstart\":" + String(cfgNightStart) + ",\"nend\":" + cfgNightEnd + ",\"driver\":" + cfgDriver + "}";
   server.send(200, "application/json", j);
@@ -592,6 +635,7 @@ void handleSave() {
     if (n >= 0) applyBuses(list, n);
   }
   cfgRotate = argByte("rotate", cfgRotate, ROTATE_MIN_S, ROTATE_MAX_S);
+  cfgScroll = argByte("scroll", cfgScroll, SCROLL_MIN, SCROLL_MAX);
 
   cfgBri = argByte("bri", cfgBri, 1, 255);
   cfgNightBri = argByte("nbri", cfgNightBri, 1, 255);
@@ -763,19 +807,28 @@ void loop() {
 
   if (restartAt && (int32_t)(millis() - restartAt) > 0) ESP.restart();
 
-  static uint32_t lastDraw = 0;
-  if (millis() - lastDraw >= 500) {
-    lastDraw = millis();
+  // Redraw once per ticker step on a fixed schedule: the next step is due one
+  // step after the last one was due, not after it finished, so loop overhead
+  // doesn't pile up and make the ticker jump 2 px now and then. The ticker's
+  // position comes from that scheduled time too, so each redraw moves it exactly 1 px.
+  static uint32_t nextDraw = 0;
+  uint32_t step = scrollMsPerPx(cfgScroll);
+  if ((int32_t)(millis() - nextDraw) >= 0) {
+    frameMs = nextDraw;
+    nextDraw += step;
+    if ((int32_t)(millis() - nextDraw) >= 0) nextDraw = millis() + step;   // fell far behind: start over
     render();
   }
-  if (fading) {
-    static uint32_t lastStep = 0;
+  // Between frames, fade steps keep a slow ticker's fades smooth (~60 steps a
+  // second), but never within 6 ms of the next frame, so they don't delay it.
+  if (fading && (int32_t)(nextDraw - millis()) > 6) {
     uint32_t t = millis() - fadeStart;
-    if (t >= FADE_MS || millis() - lastStep >= 15) {   // ~60 steps per second
-      lastStep = millis();
-      drawFadeStep(t);
+    if (t >= FADE_MS || millis() - lastFadeStep >= 15) {
+      drawFadeStep(t < FADE_MS ? t : FADE_MS);
       if (t >= FADE_MS) fading = false;
     }
   }
-  delay(2);
+  // Sleep up to 2 ms, but wake in time for the next frame.
+  int32_t until = (int32_t)(nextDraw - millis());
+  delay(until >= 2 ? 2 : until > 0 ? until : 0);
 }

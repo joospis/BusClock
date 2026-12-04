@@ -58,7 +58,8 @@
     <div id="buses"></div>
     <button id="addBus">+ Add a bus</button>
     <div class="grid" style="margin-top:12px">
-      <div><label for="rotate">Switch buses every <b id="rotateV">5</b> s</label><input id="rotate" type="range" min="3" max="30" value="5"></div>
+      <div><label for="rotate">If the stop name fits, switch after <b id="rotateV">5</b> s</label><input id="rotate" type="range" min="3" max="30" value="5"></div>
+      <div><label for="scroll">Scroll speed: <b id="scrollV">40</b> px/s</label><input id="scroll" type="range" min="10" max="100" value="40"></div>
       <div><label for="net">Connection</label>
         <select id="net">
           <option value="online">Online</option>
@@ -81,6 +82,7 @@
         </select></div>
       <div><label for="clock">Clock</label><input id="clock" type="time" value="16:13"></div>
       <div><label for="mRoute">Route badge (blank = none)</label><input id="mRoute" value="30" maxlength="7"></div>
+      <div><label for="mStop">Stop name (ticker)</label><input id="mStop" value="Puffton Village Apts toward Old Belchertown Road" maxlength="80"></div>
       <div><label for="mColor">Badge color</label><input id="mColor" type="color" value="#fbb033" style="height:38px;padding:2px"></div>
       <div><label for="walk">Walk to the stop: <b id="walkV">4</b> min</label><input id="walk" type="range" min="0" max="20" value="4"></div>
       <div><label class="check" style="margin-top:26px"><input type="checkbox" id="hasStop" checked> Stop configured</label></div>
@@ -175,7 +177,8 @@ function render() {
     P.drawMain(frame, P.mainView({ hour: hh, minute: mm, route: $("mRoute").value.trim(),
       routeColor: color565($("mColor").value),
       now, dep, fetched: age === "never" ? 0 : now - Number(age),
-      hasStop: $("hasStop").checked, walk, maxAge: LIVE_MAX_AGE_S }));
+      hasStop: $("hasStop").checked, walk, maxAge: LIVE_MAX_AGE_S,
+      stopName: $("mStop").value.trim(), scrollMs: Math.floor(performance.now()), msPerPx: msPerPx() }));
   } else {
     const nowMs = Date.now(), now = Math.floor(nowMs / 1000);
     const wifiDown = $("net").value === "wifi";
@@ -188,7 +191,8 @@ function render() {
       const b = live.buses[shownBus()];
       const dep = b ? b.deps.filter((t) => t >= now).slice(0, 2) : [];   // getDepartures()
       P.drawMain(frame, P.mainView({ hour, minute, route: b ? b.route.name : "", routeColor: b ? color565(b.route.color) : 0,
-        now, dep, fetched: b ? b.fetched : 0, hasStop: !!(b && b.stopKey), walk: b ? b.walk : 4, maxAge: LIVE_MAX_AGE_S }));
+        now, dep, fetched: b ? b.fetched : 0, hasStop: !!(b && b.stopKey), walk: b ? b.walk : 4, maxAge: LIVE_MAX_AGE_S,
+        stopName: b ? b.stopName : "", scrollMs: Math.floor(performance.now()) - rotation.since, msPerPx: msPerPx() }));
     }
     liveStatus(now);
   }
@@ -213,7 +217,17 @@ function fillSelect(sel, items, value) {
   sel.value = value;
 }
 
-const shownBus = () => P.rotationIndex(Math.floor(performance.now()), live.buses.length, Number($("rotate").value));
+// Like the firmware: each bus stays for one pass of its ticker (or the rotate
+// setting if its stop name fits), then the next one comes on.
+const rotation = { index: 0, since: 0 };
+const msPerPx = () => P.scrollMsPerPx(Number($("scroll").value));
+function shownBus() {
+  const n = live.buses.length, b = live.buses[rotation.index];
+  const w = P.textWidth(P.tickerText(!!(b && b.stopKey), b ? b.stopName : ""), 1);
+  const pass = P.tickerPassMs(w, msPerPx());
+  P.rotationStep(rotation, Math.floor(performance.now()), n, pass || Number($("rotate").value) * 1000);
+  return rotation.index;
+}
 
 async function loadRoutes() {
   try {
@@ -259,9 +273,11 @@ function renderBuses() {
     const routes = live.routes.length ? live.routes : [b.route];
     fillSelect(rs, routes.map((r) => [r.id, r.name + (r.long ? " · " + r.long : "")]), b.route.id);
     ss.innerHTML = "<option>Loading stops…</option>";
+    const stopName = () => (ss.value && ss.selectedOptions[0] ? ss.selectedOptions[0].textContent.replace(" → ", " toward ") : "");
     stopsFor(b.route.id).then((stops) => {
       fillSelect(ss, [["", "Choose a stop…"], ...stops.map((s) => [s.id + ":" + s.dir, s.name + " → " + s.toward])], b.stopKey);
       if (ss.value !== b.stopKey) setStop(b, ss.value);   // stop isn't on this route
+      b.stopName = stopName();                            // same text the setup page saves
     }).catch((e) => { ss.innerHTML = "<option>Couldn't load stops (" + e.message + ")</option>"; });
     rs.onchange = () => {
       const r = live.routes.find((x) => String(x.id) === rs.value);
@@ -270,7 +286,7 @@ function renderBuses() {
       setStop(b, "");
       renderBuses();
     };
-    ss.onchange = () => setStop(b, ss.value);
+    ss.onchange = () => { b.stopName = stopName(); setStop(b, ss.value); };
     w.oninput = () => { b.walk = Math.max(0, Math.min(20, Number(w.value) || 0)); render(); };
     rm.onclick = () => { live.buses.splice(i, 1); renderBuses(); render(); };
     row.append(badgeEl(b.route), rs, ss, w, rm);
@@ -363,8 +379,8 @@ $("addBus").onclick = () => {
   renderBuses();
   render();
 };
-for (const id of ["walk", "bri", "rotate"]) $(id).addEventListener("input", () => { $(id + "V").textContent = $(id).value; render(); });
-for (const id of ["m1", "m2", "age", "clock", "hasStop", "mRoute", "mColor"]) $(id).addEventListener("input", render);
+for (const id of ["walk", "bri", "rotate", "scroll"]) $(id).addEventListener("input", () => { $(id + "V").textContent = $(id).value; render(); });
+for (const id of ["m1", "m2", "age", "clock", "hasStop", "mRoute", "mColor", "mStop"]) $(id).addEventListener("input", render);
 $("net").addEventListener("input", () => {
   if ($("net").value === "wifi") live.wifiDownAt = Date.now();   // the 10 s grace starts now
   render();
@@ -374,7 +390,7 @@ try { const t = localStorage.getItem("busclock-sim-tab"); if (t) document.queryS
 renderBuses();
 loadRoutes();
 tick();
-setInterval(tick, 500);   // the firmware redraws every 500 ms
+setInterval(tick, 10);    // at least as often as the ticker moves (the firmware redraws once per pixel step)
 </script>
 </body>
 </html>

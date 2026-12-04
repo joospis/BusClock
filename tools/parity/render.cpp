@@ -25,7 +25,8 @@ int main(int argc, char** argv) {
       uint32_t bg = 0;
       parseHexColor(s["routeColor"] | "000000", &bg);
       MainInput in = {s["hour"] | 0, s["minute"] | 0, s["route"] | "", rgb565(bg),
-                      now, deps.data(), (int)deps.size(), fetched, s["hasStop"] | true, s["walk"] | 4, 180};
+                      now, deps.data(), (int)deps.size(), fetched, s["hasStop"] | true, s["walk"] | 4, 180,
+                      s["stop"] | "", s["scrollMs"] | 0u};
       drawMain(fr, mainView(in));
     } else if (screen == "setup") {
       drawSetupScreen(fr, s["ssid"] | "", s["ip"] | "");

@@ -92,22 +92,40 @@ void test_json_round_trip() {
 
 // ------------------------------------------------------------------ rotation
 void test_rotation() {
-  TEST_ASSERT_EQUAL_INT(0, rotationIndex(123456, 0, 5));
-  TEST_ASSERT_EQUAL_INT(0, rotationIndex(123456, 1, 5));   // one bus: never rotates
-  TEST_ASSERT_EQUAL_INT(0, rotationIndex(0, 3, 5));
-  TEST_ASSERT_EQUAL_INT(0, rotationIndex(4999, 3, 5));
-  TEST_ASSERT_EQUAL_INT(1, rotationIndex(5000, 3, 5));
-  TEST_ASSERT_EQUAL_INT(2, rotationIndex(10000, 3, 5));
-  TEST_ASSERT_EQUAL_INT(0, rotationIndex(15000, 3, 5));    // wraps around
-  TEST_ASSERT_EQUAL_INT(1, rotationIndex(3000, 2, 3));
-  TEST_ASSERT_EQUAL_INT(1, rotationIndex(5000, 2, 0));     // a 0 s setting counts as 1 s (no divide by zero)
+  Rotation r = {0, 0};
+  TEST_ASSERT_FALSE(rotationStep(&r, 99999, 1, 5000));   // one bus: never switches
+  TEST_ASSERT_EQUAL_INT(0, r.index);
+  TEST_ASSERT_EQUAL_UINT32(0, r.since);                   // so its ticker keeps looping
+  TEST_ASSERT_FALSE(rotationStep(&r, 4999, 3, 5000));
+  TEST_ASSERT_TRUE(rotationStep(&r, 5000, 3, 5000));
+  TEST_ASSERT_EQUAL_INT(1, r.index);
+  TEST_ASSERT_EQUAL_UINT32(5000, r.since);
+  TEST_ASSERT_TRUE(rotationStep(&r, 9000, 3, 4000));     // each bus has its own page time
+  TEST_ASSERT_EQUAL_INT(2, r.index);
+  TEST_ASSERT_TRUE(rotationStep(&r, 13000, 3, 4000));
+  TEST_ASSERT_EQUAL_INT(0, r.index);                      // wraps around
+  TEST_ASSERT_FALSE(rotationStep(&r, 13500, 3, 0));       // pages last at least 1 s
+  TEST_ASSERT_TRUE(rotationStep(&r, 14000, 3, 0));
+  r.index = 3;
+  TEST_ASSERT_TRUE(rotationStep(&r, 14001, 2, 99999));   // list got shorter: start over
+  TEST_ASSERT_EQUAL_INT(0, r.index);
+  TEST_ASSERT_EQUAL_UINT32(14001, r.since);
 }
 
-void test_rotation_gives_each_bus_equal_time() {
-  int seen[4] = {0};
-  for (uint32_t ms = 0; ms < 120000; ms += 500) seen[rotationIndex(ms, 4, 7)]++;   // 2 minutes at render()'s pace
-  // 120 s / 7 s slots: every bus gets 4 or 5 slots of 14 samples
-  for (int i = 0; i < 4; i++) TEST_ASSERT_TRUE(seen[i] >= 4 * 14 && seen[i] <= 5 * 14);
+void test_rotation_gives_each_bus_its_page_time() {
+  // pages of 6, 9 and 12 s, stepped at render's pace (25 ms) for 5 minutes
+  const uint32_t page[3] = {6000, 9000, 12000};
+  Rotation r = {0, 0};
+  uint32_t shown[3] = {0, 0, 0};
+  for (uint32_t ms = 0; ms < 300000; ms += 25) {
+    rotationStep(&r, ms, 3, page[r.index]);
+    shown[r.index] += 25;
+  }
+  // a full round is 27 s; each bus gets its share of 300 s, give or take one page
+  for (int i = 0; i < 3; i++) {
+    uint32_t expect = 300000UL * page[i] / 27000;
+    TEST_ASSERT_TRUE(shown[i] + page[i] >= expect && shown[i] <= expect + page[i]);
+  }
 }
 
 // ------------------------------------------------------------------ fetching
@@ -187,7 +205,7 @@ int main() {
   RUN_TEST(test_parse_default_walk_and_max);
   RUN_TEST(test_json_round_trip);
   RUN_TEST(test_rotation);
-  RUN_TEST(test_rotation_gives_each_bus_equal_time);
+  RUN_TEST(test_rotation_gives_each_bus_its_page_time);
   RUN_TEST(test_unique_stops);
   RUN_TEST(test_round_fetches_every_stop);
   RUN_TEST(test_round_adds_one_badge_at_most);

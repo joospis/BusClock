@@ -70,11 +70,23 @@ static inline void busListJson(const BusConfig* b, int n, JsonDocument& doc) {
   }
 }
 
-// Which bus the panel shows at time ms: each gets `seconds` in turn.
-static inline int rotationIndex(uint32_t ms, int count, int seconds) {
-  if (count <= 1) return 0;
-  if (seconds < 1) seconds = 1;
-  return (int)((ms / ((uint32_t)seconds * 1000UL)) % (uint32_t)count);
+// Which bus is on screen, and since when. Each bus stays for its own page time
+// (one pass of its ticker), then the next one comes on. With one bus nothing
+// switches, so `since` stays put and its ticker just keeps looping.
+struct Rotation {
+  int index;
+  uint32_t since;
+};
+
+// Move on if the bus on screen has had pageMs. Returns true when it switched.
+static inline bool rotationStep(Rotation* r, uint32_t ms, int count, uint32_t pageMs) {
+  if (count <= 1) { r->index = 0; return false; }
+  if (r->index >= count) { r->index = 0; r->since = ms; return true; }   // list got shorter
+  if (pageMs < 1000) pageMs = 1000;
+  if (ms - r->since < pageMs) return false;
+  r->index = (r->index + 1) % count;
+  r->since = ms;
+  return true;
 }
 
 // The distinct stops in the list, in order of first appearance. Buses at the
