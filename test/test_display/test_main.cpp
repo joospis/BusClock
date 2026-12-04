@@ -404,6 +404,154 @@ void test_firmware_messages_fit_large() {
   for (const char* s : lines) TEST_ASSERT_EQUAL_INT_MESSAGE(2, fitScale(s), s);
 }
 
+// ------------------------------------------------------------------ fades
+void test_dim565() {
+  uint16_t white = RGB565(0xFF, 0xFF, 0xFF);
+  TEST_ASSERT_EQUAL_HEX16(white, dim565(white, 256));
+  TEST_ASSERT_EQUAL_HEX16(0, dim565(white, 0));
+  TEST_ASSERT_EQUAL_HEX16(RGB565(0x78, 0x7C, 0x78), dim565(white, 128));   // each channel halved
+  TEST_ASSERT_EQUAL_HEX16(RGB565(0x78, 0, 0), dim565(RGB565(0xFF, 0, 0), 128));
+}
+
+void test_fade_leaves_unchanged_sections_alone() {
+  for (uint32_t t = 0; t <= 400; t += 50)
+    TEST_ASSERT_EQUAL_HEX16(C_CLOCK, fadePixel(C_CLOCK, C_CLOCK, false, t, 400));
+  // a pixel that stays lit in a changed section still dips with its section
+  TEST_ASSERT_EQUAL_HEX16(0, fadePixel(C_CLOCK, C_CLOCK, true, 200, 400));
+}
+
+void test_fade_goes_out_then_in() {
+  const uint16_t R = RGB565(0xFF, 0, 0), G = RGB565(0, 0xFF, 0);
+  TEST_ASSERT_EQUAL_HEX16(R, fadePixel(R, G, true, 0, 400));       // starts at the old color
+  TEST_ASSERT_EQUAL_HEX16(0, fadePixel(R, G, true, 200, 400));         // black halfway
+  TEST_ASSERT_EQUAL_HEX16(G, fadePixel(R, G, true, 400, 400));   // ends at the new color
+  TEST_ASSERT_EQUAL_HEX16(G, fadePixel(R, G, true, 9999, 400));
+  // the old color only ever dims, the new one only brightens
+  uint16_t prev = 0xFFFF;
+  for (uint32_t t = 0; t < 200; t += 10) {
+    uint16_t c = fadePixel(R, G, true, t, 400);
+    TEST_ASSERT_TRUE(((c >> 11) & 0x1F) <= ((prev >> 11) & 0x1F));
+    TEST_ASSERT_EQUAL_INT(0, (c >> 5) & 0x3F);
+    prev = c;
+  }
+  prev = 0;
+  for (uint32_t t = 200; t <= 400; t += 10) {
+    uint16_t c = fadePixel(R, G, true, t, 400);
+    TEST_ASSERT_TRUE(((c >> 5) & 0x3F) >= ((prev >> 5) & 0x3F));
+    TEST_ASSERT_EQUAL_INT(0, (c >> 11) & 0x1F);
+    prev = c;
+  }
+}
+
+void test_fade_from_and_to_black() {
+  TEST_ASSERT_EQUAL_HEX16(0, fadePixel(0, C_CLOCK, true, 100, 400));        // new pixel waits for the fade-in
+  TEST_ASSERT_EQUAL_HEX16(0, fadePixel(C_CLOCK, 0, true, 300, 400));        // removed pixel is gone after the fade-out
+}
+
+void test_frame_compare() {
+  Frame a, b;
+  TEST_ASSERT_TRUE(a.sameAs(b));
+  drawMessage(a, "WIFI", "OFFLINE");
+  TEST_ASSERT_FALSE(a.sameAs(b));
+  drawMessage(b, "WIFI", "OFFLINE");
+  TEST_ASSERT_TRUE(a.sameAs(b));
+  a.clear();
+  TEST_ASSERT_TRUE(a.sameAs(Frame()));
+}
+
+// Fade a main screen from mins1 to mins2 and report which areas dipped at the midpoint.
+static void fadeMid(const MainView& a, const MainView& b, Buffer& mid) {
+  Frame fa, fb;
+  drawMain(fa, a);
+  drawMain(fb, b);
+  drawFade(mid, fa, fb, 200, 400);
+}
+
+// Lit pixels of section sec in f that are dark / unchanged in mid.
+static void litStats(const Frame& f, const Buffer& mid, uint8_t sec, int* lit, int* dark, int* same) {
+  *lit = *dark = *same = 0;
+  for (int y = 0; y < PANEL_H; y++)
+    for (int x = 0; x < PANEL_W; x++)
+      if (f.sec[y][x] == sec && f.px[y][x]) {
+        (*lit)++;
+        *dark += mid.px[y][x] == 0;
+        *same += mid.px[y][x] == f.px[y][x];
+      }
+}
+
+void test_clock_fades_digit_by_digit() {
+  time_t d[1] = {NOW + 20 * 60};
+  MainInput in = input(d, 1);
+  in.hour = 16; in.minute = 12;   // "4:12": 4 = +0, colon = +1, 1 = +2, 2 = +3
+  MainView a = mainView(in);
+  in.minute = 14;
+  MainView b = mainView(in);
+  Frame fa;
+  drawMain(fa, a);
+  Buffer mid;
+  fadeMid(a, b, mid);
+  int lit, dark, same;
+  litStats(fa, mid, SEC_CLOCK + 3, &lit, &dark, &same);   // the 2: fades out completely
+  TEST_ASSERT_TRUE(lit > 0);
+  TEST_ASSERT_EQUAL_INT(lit, dark);
+  for (int i = 0; i < 3; i++) {                           // 4, colon and 1 stay lit
+    litStats(fa, mid, SEC_CLOCK + i, &lit, &dark, &same);
+    TEST_ASSERT_TRUE(lit > 0);
+    TEST_ASSERT_EQUAL_INT(lit, same);
+  }
+  litStats(fa, mid, SEC_UNIT, &lit, &dark, &same);
+  TEST_ASSERT_EQUAL_INT(lit, same);
+}
+
+void test_countdown_fades_as_a_whole() {
+  time_t d1[1] = {NOW + 12 * 60}, d2[1] = {NOW + 14 * 60};
+  MainView a = mainView(input(d1, 1)), b = mainView(input(d2, 1));
+  Frame fa;
+  drawMain(fa, a);
+  Buffer mid;
+  fadeMid(a, b, mid);
+  int lit, dark, same;
+  litStats(fa, mid, SEC_BIG, &lit, &dark, &same);   // the 1 of 12 goes dark with the 2
+  TEST_ASSERT_TRUE(lit > 0);
+  TEST_ASSERT_EQUAL_INT(lit, dark);
+}
+
+void test_new_bus_fades_even_when_identical() {
+  time_t d[2] = {NOW + 7 * 60, NOW + 20 * 60};
+  MainView v = mainView(input(d, 2));
+  Frame a, b;
+  a.page = 1; drawMain(a, v);
+  b.page = 2; drawMain(b, v);
+  TEST_ASSERT_FALSE(a.sameAs(b));                   // a different page counts as a change
+  Buffer mid;
+  drawFade(mid, a, b, 200, 400);
+  int lit, dark, same;
+  const uint8_t busParts[] = {SEC_BIG, SEC_UNIT, SEC_CHEVRON, SEC_NEXT};
+  for (uint8_t sec : busParts) {
+    litStats(a, mid, sec, &lit, &dark, &same);
+    TEST_ASSERT_TRUE(lit > 0);
+    TEST_ASSERT_EQUAL_INT(lit, dark);
+  }
+  for (int i = 0; i < 4; i++) {                     // the clock and dividers don't fade
+    litStats(a, mid, SEC_CLOCK + i, &lit, &dark, &same);
+    TEST_ASSERT_EQUAL_INT(lit, same);
+  }
+  litStats(a, mid, SEC_DIVIDERS, &lit, &dark, &same);
+  TEST_ASSERT_EQUAL_INT(lit, same);
+  // the same bus redrawn identically is not a change
+  Frame c;
+  c.page = 1; drawMain(c, v);
+  TEST_ASSERT_TRUE(a.sameAs(c));
+}
+
+void test_sections_do_not_change_pixels() {
+  // drawing the clock in sections lights exactly what one drawText would
+  Buffer whole, parts;
+  drawText(whole, 3, 1, "12:59", C_CLOCK, 2);
+  drawClock(parts, 3, 1, "12:59", 2);
+  TEST_ASSERT_EQUAL_MEMORY(whole.px, parts.px, sizeof whole.px);
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_text_width);
@@ -433,5 +581,14 @@ int main() {
   RUN_TEST(test_setup_screen);
   RUN_TEST(test_messages_are_large_when_they_fit);
   RUN_TEST(test_firmware_messages_fit_large);
+  RUN_TEST(test_dim565);
+  RUN_TEST(test_fade_leaves_unchanged_sections_alone);
+  RUN_TEST(test_fade_goes_out_then_in);
+  RUN_TEST(test_fade_from_and_to_black);
+  RUN_TEST(test_frame_compare);
+  RUN_TEST(test_clock_fades_digit_by_digit);
+  RUN_TEST(test_countdown_fades_as_a_whole);
+  RUN_TEST(test_new_bus_fades_even_when_identical);
+  RUN_TEST(test_sections_do_not_change_pixels);
   return UNITY_END();
 }

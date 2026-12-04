@@ -8,11 +8,6 @@
 #include "display.h"
 #include "logic.h"
 
-struct Frame : Canvas {
-  uint16_t px[PANEL_H][PANEL_W] = {};
-  void set(int x, int y, uint16_t c) override { px[y][x] = c; }
-};
-
 int main(int argc, char** argv) {
   std::ifstream f(argc > 1 ? argv[1] : "scenarios.json");
   std::stringstream ss;
