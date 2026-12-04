@@ -321,6 +321,7 @@ Frame shownFrame;       // where the panel is heading (the latest screen)
 Frame fadeFrom;         // what the panel showed when the fade began
 bool fading = false;
 uint32_t fadeStart = 0;
+uint32_t lastFadeStep = 0;   // when drawFadeStep last put a frame on the panel
 
 struct PanelOut : Canvas {
   void set(int x, int y, uint16_t c) override { panel->drawPixel(x, y, c); }
@@ -330,13 +331,14 @@ struct PanelOut : Canvas {
 void drawFadeStep(uint32_t t) {
   drawFade(panelOut, fadeFrom, shownFrame, t, FADE_MS);
   panel->flipDMABuffer();
+  lastFadeStep = millis();
 }
 
 // Show panelCanvas: start a fade if it differs from what's on screen. A screen
 // that changes again mid-fade becomes the new target of the running fade.
 // A change in the ticker alone is shown at once.
 void presentFrame() {
-  if (panelCanvas.sameAs(shownFrame)) return;
+  if (!fading && panelCanvas.sameAs(shownFrame)) return;
   if (!fading && !needsFade(shownFrame, panelCanvas)) {
     shownFrame = panelCanvas;
     fadeFrom = shownFrame;
@@ -349,6 +351,11 @@ void presentFrame() {
     fadeStart = millis();
   }
   shownFrame = panelCanvas;
+  // Put it on the panel now, so the ticker keeps moving on schedule during a
+  // fade instead of waiting for the next fade step.
+  uint32_t t = millis() - fadeStart;
+  drawFadeStep(t < FADE_MS ? t : FADE_MS);
+  if (t >= FADE_MS) fading = false;
 }
 
 // Show panelCanvas at once, with no fade (used before the main loop runs).
@@ -812,14 +819,16 @@ void loop() {
     if ((int32_t)(millis() - nextDraw) >= 0) nextDraw = millis() + step;   // fell far behind: start over
     render();
   }
-  if (fading) {
-    static uint32_t lastStep = 0;
+  // Between frames, fade steps keep a slow ticker's fades smooth (~60 steps a
+  // second), but never within 6 ms of the next frame, so they don't delay it.
+  if (fading && (int32_t)(nextDraw - millis()) > 6) {
     uint32_t t = millis() - fadeStart;
-    if (t >= FADE_MS || millis() - lastStep >= 15) {   // ~60 steps per second
-      lastStep = millis();
-      drawFadeStep(t);
+    if (t >= FADE_MS || millis() - lastFadeStep >= 15) {
+      drawFadeStep(t < FADE_MS ? t : FADE_MS);
       if (t >= FADE_MS) fading = false;
     }
   }
-  delay(2);
+  // Sleep up to 2 ms, but wake in time for the next frame.
+  int32_t until = (int32_t)(nextDraw - millis());
+  delay(until >= 2 ? 2 : until > 0 ? until : 0);
 }
