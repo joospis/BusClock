@@ -16,6 +16,7 @@ input[type=range]{padding:0;border:0;background:none}
 button{background:#fbb033;color:#111;border:0;font-weight:600;cursor:pointer}
 button.sec{background:#2a2a2a;color:#eee}
 .row{display:flex;gap:8px;align-items:end}.row>*{flex:1}
+.chk{display:flex;align-items:center;gap:8px;font-size:14px;color:#eee}.chk input{width:auto;margin:0}
 .st{font-size:14px;line-height:1.7}.warn{color:#ff6b6b}.ok{color:#5ee27a}
 #msg{margin:10px 0;font-size:14px;min-height:20px}
 .badge{display:inline-block;min-width:28px;padding:2px 6px;border-radius:4px;font-weight:700;text-align:center;font-size:14px;margin-right:4px}
@@ -51,6 +52,10 @@ button.sec{background:#2a2a2a;color:#eee}
 <label for="scroll">Stop name scroll speed: <b id="scrollV"></b> pixels per second</label><input type="range" id="scroll" name="scroll" min="10" max="100">
 <div class="row"><div><label for="nstart">Night starts</label><select id="nstart" name="nstart"></select></div>
 <div><label for="nend">Night ends</label><select id="nend" name="nend"></select></div></div>
+<label class="chk"><input type="checkbox" id="sleep" name="sleep"> Sleep: turn the panel off when nobody needs it</label>
+<div class="row"><div><label for="sstart">Sleep starts</label><select id="sstart" name="sstart"></select></div>
+<div><label for="send">Sleep ends</label><select id="send" name="send"></select></div></div>
+<p class="sub" style="margin:4px 0 0">While asleep the panel is dark and the clock stops checking for buses (it starts again a few minutes before waking). Press the BOOT button briefly to see the clock for a minute.</p>
 <label for="driver">Panel driver chip (try another if the panel shows noise)</label>
 <select id="driver" name="driver"><option value="0">Standard shift register (most panels)</option>
 <option value="1">FM6126A</option><option value="2">ICN2038S</option></select>
@@ -63,7 +68,7 @@ button.sec{background:#2a2a2a;color:#eee}
 const $=id=>document.getElementById(id);
 const esc=t=>String(t).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 function opt(sel,v,t){const o=document.createElement('option');o.value=v;o.textContent=t;sel.appendChild(o);}
-for(const s of ['nstart','nend'])for(let h=0;h<24;h++)opt($(s),h,((h%12)||12)+(h<12?' AM':' PM'));
+for(const s of ['nstart','nend','sstart','send'])for(let h=0;h<24;h++)opt($(s),h,((h%12)||12)+(h<12?' AM':' PM'));
 for(const id of ['rotate','bri','nbri','scroll'])$(id).oninput=()=>$(id+'V').textContent=$(id).value;
 // Route and stop lists come straight from PVTA's bus tracker (it allows
 // browser requests), so they only load while this phone is online.
@@ -147,7 +152,8 @@ async function loadConfig(){
   $('rotate').min=c.rotateMin;$('rotate').max=c.rotateMax;
   $('scroll').min=c.scrollMin;$('scroll').max=c.scrollMax;
   $('ssid').value=c.ssid;
-  for(const k of ['rotate','bri','nbri','scroll','nstart','nend','driver'])$(k).value=c[k];
+  for(const k of ['rotate','bri','nbri','scroll','nstart','nend','sstart','send','driver'])$(k).value=c[k];
+  $('sleep').checked=c.sleep;
   for(const id of ['rotate','bri','nbri','scroll'])$(id+'V').textContent=$(id).value;
   renderBuses();
   try{routes=(await getJson('Routes/GetVisibleRoutes')).filter(r=>r.IsVisible!==false).sort((a,b)=>a.SortOrder-b.SortOrder);}
@@ -169,6 +175,7 @@ async function status(){
     const s=await (await fetch('/api/status')).json();
     let h='Wi-Fi: '+(s.connected?'<span class=ok>connected to '+esc(s.ssid)+'</span> ('+s.ip+')':'<span class=warn>not connected</span>')+'<br>';
     h+='Time: '+(s.time||'not set yet')+'<br>';
+    if(s.asleep)h+='Panel: asleep<br>';
     const age=a=>a<120?a+' s ago':Math.round(a/60)+' min ago';
     if(!s.buses.length)h+='Buses: <span class=warn>none chosen</span><br>';
     s.buses.forEach((b,i)=>{

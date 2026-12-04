@@ -68,8 +68,26 @@ static inline bool isNight(int hour, int start, int end) {
   return hour >= start || hour < end;
 }
 
+// ------------------------------------------------------------------ sleep
+// The panel goes dark from startHour to endHour (wrapping midnight like the
+// night window); start == end means never. Fetching stops too, but starts again
+// SLEEP_PREFETCH_MIN minutes before waking so the countdown is fresh.
+#define SLEEP_PREFETCH_MIN 3
+#define SLEEP_PEEK_MS 60000UL   // a short BOOT press shows the clock this long
+
+static inline bool isAsleep(bool enabled, int hour, int startHour, int endHour) {
+  return enabled && isNight(hour, startHour, endHour);
+}
+
+// Should the clock fetch at this time of day (minutes since midnight)?
+static inline bool sleepFetchAllowed(bool enabled, int minuteOfDay, int startHour, int endHour) {
+  if (!isAsleep(enabled, minuteOfDay / 60, startHour, endHour)) return true;
+  int soon = (minuteOfDay + SLEEP_PREFETCH_MIN) % (24 * 60);
+  return !isAsleep(enabled, soon / 60, startHour, endHour);
+}
+
 // ------------------------------------------------------------------ which screen
-enum ScreenKind { SCREEN_MAIN, SCREEN_SETUP, SCREEN_SETTING_CLOCK, SCREEN_WIFI_OFFLINE };
+enum ScreenKind { SCREEN_MAIN, SCREEN_SETUP, SCREEN_SETTING_CLOCK, SCREEN_WIFI_OFFLINE, SCREEN_SLEEP };
 
 // While Wi-Fi is down the panel alternates: countdown for MAIN_MS, then
 // "WIFI OFFLINE" for OFFLINE_MS. It waits GRACE_MS first so short blips don't flash.
@@ -86,12 +104,14 @@ struct ScreenInput {
   bool timeValid;        // the clock has been set
   uint32_t offlineMs;    // how long the home network has been down (0 if connected)
   uint32_t ms;           // millis(), for the flash phase
+  bool asleep;           // inside the sleep window (and not woken with BOOT)
 };
 
 static inline ScreenKind chooseScreen(const ScreenInput& s) {
   // Setup screen only when someone needs it: nothing saved yet, BOOT held,
   // or a phone has joined the setup network.
   if (s.apActive && (!s.hasSavedWifi || s.forceSetup || s.setupClient)) return SCREEN_SETUP;
+  if (s.asleep) return SCREEN_SLEEP;
   if (!s.timeValid) return s.connected ? SCREEN_SETTING_CLOCK : SCREEN_WIFI_OFFLINE;
   if (!s.connected && s.offlineMs >= OFFLINE_FLASH_GRACE_MS &&
       s.ms % (OFFLINE_FLASH_MAIN_MS + OFFLINE_FLASH_OFFLINE_MS) >= OFFLINE_FLASH_MAIN_MS)
