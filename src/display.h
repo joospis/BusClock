@@ -38,12 +38,22 @@ struct Canvas {
 };
 
 // Parts of the screen that fade as a whole: when any pixel of one changes, the
-// whole part fades out and back in (all of "12" when the minutes go to "14").
+// whole part fades out and back in. Each clock character is its own part, so
+// 4:12 -> 4:14 fades only the "2"; the countdown is one part, so 12 -> 14 MIN
+// fades the whole number.
 enum Section : uint8_t {
-  SEC_NONE = 0, SEC_DIVIDERS, SEC_BADGE, SEC_HOUR, SEC_COLON, SEC_MINUTE,
-  SEC_BIG, SEC_UNIT, SEC_CHEVRON, SEC_NEXT, SEC_LINE1, SEC_LINE2, SEC_LINE3,
+  SEC_NONE = 0, SEC_DIVIDERS, SEC_BADGE,
+  SEC_CLOCK,                       // one per character: SEC_CLOCK + 0 .. + 4 ("12:59")
+  SEC_BIG = SEC_CLOCK + 5, SEC_UNIT, SEC_CHEVRON, SEC_NEXT,
+  SEC_LINE1, SEC_LINE2, SEC_LINE3,
   SEC_COUNT
 };
+
+// The parts that belong to one bus. Switching to another bus fades all of
+// them, even when they look the same, so you can tell the page changed.
+static inline bool busSection(uint8_t s) {
+  return s == SEC_BADGE || s == SEC_BIG || s == SEC_UNIT || s == SEC_CHEVRON || s == SEC_NEXT;
+}
 
 // ------------------------------------------------------------------ font (3x5)
 static const char FONT_CHARS[] = " !-.:0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -88,14 +98,11 @@ static inline void drawCentered(Canvas& cv, int y, const char* s, uint16_t c, in
   drawText(cv, (PANEL_W - textWidth(s, k)) / 2, y, s, c, k);
 }
 
-// The clock as three sections: hour, colon, minutes. Same pixels as drawText.
+// The clock with each character as its own section. Same pixels as drawText.
 static inline void drawClock(Canvas& cv, int x, int y, const char* s, int k) {
-  uint8_t sec = SEC_HOUR;
-  for (int i = 0; s[i]; i++) {
-    if (s[i] == ':') sec = SEC_COLON;
-    else if (sec == SEC_COLON) sec = SEC_MINUTE;
+  for (int i = 0; s[i] && i < 5; i++) {
     char one[2] = {s[i], 0};
-    cv.section = sec;
+    cv.section = (uint8_t)(SEC_CLOCK + i);
     drawText(cv, x + 4 * k * i, y, one, C_CLOCK, k);
   }
 }
@@ -277,13 +284,15 @@ static inline void drawMessage(Canvas& cv, const char* a, const char* b) {
 // ------------------------------------------------------------------ fades
 // One whole screen, drawn off-panel so it can be compared with the last one.
 // Each pixel remembers which section drew it.
+// page says which bus the screen is for (0 = not a bus page).
 struct Frame : Canvas {
   uint16_t px[PANEL_H][PANEL_W];
   uint8_t sec[PANEL_H][PANEL_W];
+  uint8_t page = 0;
   Frame() { clear(); }
-  void clear() { memset(px, 0, sizeof px); memset(sec, 0, sizeof sec); section = SEC_NONE; }
+  void clear() { memset(px, 0, sizeof px); memset(sec, 0, sizeof sec); section = SEC_NONE; page = 0; }
   void set(int x, int y, uint16_t c) override { px[y][x] = c; sec[y][x] = section; }
-  bool sameAs(const Frame& o) const { return memcmp(px, o.px, sizeof px) == 0; }
+  bool sameAs(const Frame& o) const { return page == o.page && memcmp(px, o.px, sizeof px) == 0; }
 };
 
 // Color c at k/256 of its brightness.
@@ -309,8 +318,9 @@ static inline uint16_t fadePixel(uint16_t from, uint16_t to, bool changed, uint3
   return dim565(to, p * p / 256);
 }
 
-// Which sections differ anywhere between two frames. Unmarked background
-// (SEC_NONE) never counts, so it can't make the whole screen fade.
+// Which sections differ anywhere between two frames, plus every bus section
+// when the frames are for different buses. Unmarked background (SEC_NONE)
+// never counts, so it can't make the whole screen fade.
 static inline void changedSections(const Frame& a, const Frame& b, bool out[SEC_COUNT]) {
   memset(out, 0, SEC_COUNT * sizeof(bool));
   for (int y = 0; y < PANEL_H; y++)
@@ -319,6 +329,8 @@ static inline void changedSections(const Frame& a, const Frame& b, bool out[SEC_
         if (a.sec[y][x] < SEC_COUNT) out[a.sec[y][x]] = true;
         if (b.sec[y][x] < SEC_COUNT) out[b.sec[y][x]] = true;
       }
+  if (a.page != b.page)   // another bus: its parts fade even if they look the same
+    for (int i = 0; i < SEC_COUNT; i++) out[i] = out[i] || busSection((uint8_t)i);
   out[SEC_NONE] = false;
 }
 

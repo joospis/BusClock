@@ -467,10 +467,22 @@ static void fadeMid(const MainView& a, const MainView& b, Buffer& mid) {
   drawFade(mid, fa, fb, 200, 400);
 }
 
-void test_minutes_fade_as_a_whole() {
+// Lit pixels of section sec in f that are dark / unchanged in mid.
+static void litStats(const Frame& f, const Buffer& mid, uint8_t sec, int* lit, int* dark, int* same) {
+  *lit = *dark = *same = 0;
+  for (int y = 0; y < PANEL_H; y++)
+    for (int x = 0; x < PANEL_W; x++)
+      if (f.sec[y][x] == sec && f.px[y][x]) {
+        (*lit)++;
+        *dark += mid.px[y][x] == 0;
+        *same += mid.px[y][x] == f.px[y][x];
+      }
+}
+
+void test_clock_fades_digit_by_digit() {
   time_t d[1] = {NOW + 20 * 60};
   MainInput in = input(d, 1);
-  in.hour = 16; in.minute = 12;
+  in.hour = 16; in.minute = 12;   // "4:12": 4 = +0, colon = +1, 1 = +2, 2 = +3
   MainView a = mainView(in);
   in.minute = 14;
   MainView b = mainView(in);
@@ -478,24 +490,58 @@ void test_minutes_fade_as_a_whole() {
   drawMain(fa, a);
   Buffer mid;
   fadeMid(a, b, mid);
-  // the "1" of 12 didn't change but is dark at the midpoint with the "2"
-  int dark = 0, hourLit = 0;
-  for (int y = 0; y < PANEL_H; y++)
-    for (int x = 0; x < PANEL_W; x++) {
-      if (fa.sec[y][x] == SEC_MINUTE && fa.px[y][x]) dark += mid.px[y][x] == 0;
-      if (fa.sec[y][x] == SEC_HOUR && fa.px[y][x]) hourLit += mid.px[y][x] == fa.px[y][x];
-      if (fa.sec[y][x] == SEC_COLON && fa.px[y][x]) TEST_ASSERT_EQUAL_HEX16(fa.px[y][x], mid.px[y][x]);
-      if (fa.sec[y][x] == SEC_UNIT || fa.sec[y][x] == SEC_DIVIDERS) TEST_ASSERT_EQUAL_HEX16(fa.px[y][x], mid.px[y][x]);
-    }
-  int minutePixels = 0, hourPixels = 0;
-  for (int y = 0; y < PANEL_H; y++)
-    for (int x = 0; x < PANEL_W; x++) {
-      minutePixels += fa.sec[y][x] == SEC_MINUTE && fa.px[y][x];
-      hourPixels += fa.sec[y][x] == SEC_HOUR && fa.px[y][x];
-    }
-  TEST_ASSERT_TRUE(minutePixels > 0);
-  TEST_ASSERT_EQUAL_INT(minutePixels, dark);   // every lit pixel of "12", including the 1
-  TEST_ASSERT_EQUAL_INT(hourPixels, hourLit);  // the hour stays put
+  int lit, dark, same;
+  litStats(fa, mid, SEC_CLOCK + 3, &lit, &dark, &same);   // the 2: fades out completely
+  TEST_ASSERT_TRUE(lit > 0);
+  TEST_ASSERT_EQUAL_INT(lit, dark);
+  for (int i = 0; i < 3; i++) {                           // 4, colon and 1 stay lit
+    litStats(fa, mid, SEC_CLOCK + i, &lit, &dark, &same);
+    TEST_ASSERT_TRUE(lit > 0);
+    TEST_ASSERT_EQUAL_INT(lit, same);
+  }
+  litStats(fa, mid, SEC_UNIT, &lit, &dark, &same);
+  TEST_ASSERT_EQUAL_INT(lit, same);
+}
+
+void test_countdown_fades_as_a_whole() {
+  time_t d1[1] = {NOW + 12 * 60}, d2[1] = {NOW + 14 * 60};
+  MainView a = mainView(input(d1, 1)), b = mainView(input(d2, 1));
+  Frame fa;
+  drawMain(fa, a);
+  Buffer mid;
+  fadeMid(a, b, mid);
+  int lit, dark, same;
+  litStats(fa, mid, SEC_BIG, &lit, &dark, &same);   // the 1 of 12 goes dark with the 2
+  TEST_ASSERT_TRUE(lit > 0);
+  TEST_ASSERT_EQUAL_INT(lit, dark);
+}
+
+void test_new_bus_fades_even_when_identical() {
+  time_t d[2] = {NOW + 7 * 60, NOW + 20 * 60};
+  MainView v = mainView(input(d, 2));
+  Frame a, b;
+  a.page = 1; drawMain(a, v);
+  b.page = 2; drawMain(b, v);
+  TEST_ASSERT_FALSE(a.sameAs(b));                   // a different page counts as a change
+  Buffer mid;
+  drawFade(mid, a, b, 200, 400);
+  int lit, dark, same;
+  const uint8_t busParts[] = {SEC_BIG, SEC_UNIT, SEC_CHEVRON, SEC_NEXT};
+  for (uint8_t sec : busParts) {
+    litStats(a, mid, sec, &lit, &dark, &same);
+    TEST_ASSERT_TRUE(lit > 0);
+    TEST_ASSERT_EQUAL_INT(lit, dark);
+  }
+  for (int i = 0; i < 4; i++) {                     // the clock and dividers don't fade
+    litStats(a, mid, SEC_CLOCK + i, &lit, &dark, &same);
+    TEST_ASSERT_EQUAL_INT(lit, same);
+  }
+  litStats(a, mid, SEC_DIVIDERS, &lit, &dark, &same);
+  TEST_ASSERT_EQUAL_INT(lit, same);
+  // the same bus redrawn identically is not a change
+  Frame c;
+  c.page = 1; drawMain(c, v);
+  TEST_ASSERT_TRUE(a.sameAs(c));
 }
 
 void test_sections_do_not_change_pixels() {
@@ -540,7 +586,9 @@ int main() {
   RUN_TEST(test_fade_goes_out_then_in);
   RUN_TEST(test_fade_from_and_to_black);
   RUN_TEST(test_frame_compare);
-  RUN_TEST(test_minutes_fade_as_a_whole);
+  RUN_TEST(test_clock_fades_digit_by_digit);
+  RUN_TEST(test_countdown_fades_as_a_whole);
+  RUN_TEST(test_new_bus_fades_even_when_identical);
   RUN_TEST(test_sections_do_not_change_pixels);
   return UNITY_END();
 }

@@ -396,7 +396,10 @@ void render() {
     case SCREEN_SETUP:         drawSetupScreen(panelCanvas, AP_SSID, WiFi.softAPIP().toString().c_str()); break;
     case SCREEN_SETTING_CLOCK: drawMessage(panelCanvas, "SETTING", "CLOCK..."); break;
     case SCREEN_WIFI_OFFLINE:  drawMessage(panelCanvas, "WIFI", "OFFLINE"); break;
-    case SCREEN_MAIN:          drawMainNow(time(nullptr)); break;
+    case SCREEN_MAIN:
+      panelCanvas.page = (uint8_t)(1 + shownBus());   // a new bus fades its parts even if they match
+      drawMainNow(time(nullptr));
+      break;
   }
 
   if (bri != appliedBri) { panel->setBrightness8(bri); appliedBri = bri; }
