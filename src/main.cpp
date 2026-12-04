@@ -67,6 +67,7 @@
 #define LIVE_BASE        "https://bustracker.pvta.com/InfoPoint/rest/"
 #define LIVE_INTERVAL_MS 30000UL       // average time per request to PVTA
 static_assert(LIVE_INTERVAL_MS >= 30000UL, "Poll PVTA at most once per 30 seconds on average");
+#define FADE_MS          400           // screen changes: 200 ms fade out, 200 ms fade in
 #define LIVE_MAX_AGE_S   180           // after this long without fresh data, dim the >> icon
 #define ROUTE_REFRESH_MS (24UL * 3600 * 1000)  // re-check the route's name and colors daily
 
@@ -312,10 +313,43 @@ void liveTask(void*) {
 }
 
 // ------------------------------------------------------------------ screens
-// Drawing lives in display.h; this connects it to the real panel.
-struct PanelCanvas : Canvas {
+// Drawing lives in display.h. Each screen is drawn into a Frame first; when it
+// differs from the one showing, the sections that changed fade out and back in.
+Frame panelCanvas;      // the screen being drawn right now
+Frame shownFrame;       // where the panel is heading (the latest screen)
+Frame fadeFrom;         // what the panel showed when the fade began
+bool fading = false;
+uint32_t fadeStart = 0;
+
+struct PanelOut : Canvas {
   void set(int x, int y, uint16_t c) override { panel->drawPixel(x, y, c); }
-} panelCanvas;
+} panelOut;
+
+// Put the screen on the panel, with every changed section t ms into its fade.
+void drawFadeStep(uint32_t t) {
+  drawFade(panelOut, fadeFrom, shownFrame, t, FADE_MS);
+  panel->flipDMABuffer();
+}
+
+// Show panelCanvas: start a fade if it differs from what's on screen. A screen
+// that changes again mid-fade becomes the new target of the running fade.
+void presentFrame() {
+  if (panelCanvas.sameAs(shownFrame)) return;
+  if (!fading) {
+    fadeFrom = shownFrame;
+    fading = true;
+    fadeStart = millis();
+  }
+  shownFrame = panelCanvas;
+}
+
+// Show panelCanvas at once, with no fade (used before the main loop runs).
+void presentNow() {
+  shownFrame = panelCanvas;
+  fadeFrom = shownFrame;
+  fading = false;
+  drawFadeStep(FADE_MS);
+}
 
 // The bus on screen right now: each gets cfgRotate seconds in turn.
 int shownBus() { return rotationIndex(millis(), currentBusCount(), cfgRotate); }
@@ -357,7 +391,7 @@ void render() {
     if (isNight(lt.tm_hour, cfgNightStart, cfgNightEnd)) bri = cfgNightBri;
   }
 
-  panel->clearScreen();
+  panelCanvas.clear();
   switch (chooseScreen(si)) {
     case SCREEN_SETUP:         drawSetupScreen(panelCanvas, AP_SSID, WiFi.softAPIP().toString().c_str()); break;
     case SCREEN_SETTING_CLOCK: drawMessage(panelCanvas, "SETTING", "CLOCK..."); break;
@@ -366,7 +400,7 @@ void render() {
   }
 
   if (bri != appliedBri) { panel->setBrightness8(bri); appliedBri = bri; }
-  panel->flipDMABuffer();
+  presentFrame();
 }
 
 // ------------------------------------------------------------------ config
@@ -667,6 +701,9 @@ void setupPanel() {
   // 8 MHz instead of the library's 10 MHz: with jumper wires, text showed
   // speckle noise at 10 MHz. Solid fills hide it because the data lines barely toggle.
   mxconfig.i2sspeed = HUB75_I2S_CFG::HZ_8M;
+  // The library's default target is 60 Hz, which can flicker in peripheral
+  // vision and on camera. 120 Hz merges a few more of the dimmest color steps.
+  mxconfig.min_refresh_rate = 120;
   if (cfgDriver == 1) mxconfig.driver = HUB75_I2S_CFG::FM6126A;
   else if (cfgDriver == 2) mxconfig.driver = HUB75_I2S_CFG::ICN2038S;
   panel = new MatrixPanel_I2S_DMA(mxconfig);
@@ -701,9 +738,9 @@ void setup() {
     WiFi.begin(cfgSsid.c_str(), cfgPass.c_str());
     uint32_t t0 = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) {
-      panel->clearScreen();
+      panelCanvas.clear();
       drawMessage(panelCanvas, "JOINING", "WIFI...");
-      panel->flipDMABuffer();
+      presentNow();
       delay(250);
     }
     if (WiFi.status() != WL_CONNECTED) {
@@ -727,6 +764,15 @@ void loop() {
   if (millis() - lastDraw >= 500) {
     lastDraw = millis();
     render();
+  }
+  if (fading) {
+    static uint32_t lastStep = 0;
+    uint32_t t = millis() - fadeStart;
+    if (t >= FADE_MS || millis() - lastStep >= 15) {   // ~60 steps per second
+      lastStep = millis();
+      drawFadeStep(t);
+      if (t >= FADE_MS) fading = false;
+    }
   }
   delay(2);
 }

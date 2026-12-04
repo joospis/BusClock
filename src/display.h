@@ -34,6 +34,15 @@ static const uint16_t C_RED      = RGB565(0xFF, 0x33, 0x33);
 struct Canvas {
   virtual void set(int x, int y, uint16_t c) = 0;
   virtual ~Canvas() {}
+  uint8_t section = 0;   // which part of the screen is being drawn (SEC_*), for fades
+};
+
+// Parts of the screen that fade as a whole: when any pixel of one changes, the
+// whole part fades out and back in (all of "12" when the minutes go to "14").
+enum Section : uint8_t {
+  SEC_NONE = 0, SEC_DIVIDERS, SEC_BADGE, SEC_HOUR, SEC_COLON, SEC_MINUTE,
+  SEC_BIG, SEC_UNIT, SEC_CHEVRON, SEC_NEXT, SEC_LINE1, SEC_LINE2, SEC_LINE3,
+  SEC_COUNT
 };
 
 // ------------------------------------------------------------------ font (3x5)
@@ -77,6 +86,18 @@ static inline void drawText(Canvas& cv, int x, int y, const char* s, uint16_t c,
 
 static inline void drawCentered(Canvas& cv, int y, const char* s, uint16_t c, int k) {
   drawText(cv, (PANEL_W - textWidth(s, k)) / 2, y, s, c, k);
+}
+
+// The clock as three sections: hour, colon, minutes. Same pixels as drawText.
+static inline void drawClock(Canvas& cv, int x, int y, const char* s, int k) {
+  uint8_t sec = SEC_HOUR;
+  for (int i = 0; s[i]; i++) {
+    if (s[i] == ':') sec = SEC_COLON;
+    else if (sec == SEC_COLON) sec = SEC_MINUTE;
+    char one[2] = {s[i], 0};
+    cv.section = sec;
+    drawText(cv, x + 4 * k * i, y, one, C_CLOCK, k);
+  }
 }
 
 // ------------------------------------------------------------------ main screen
@@ -182,27 +203,34 @@ static inline void drawMain(Canvas& cv, const MainView& v) {
     int bw = badgeWidth(v.route);
     int x0 = (PANEL_W - (bw + BADGE_GAP + CLOCK_MAX_W)) / 2;
     int cell = x0 + bw + BADGE_GAP;
+    cv.section = SEC_BADGE;
     drawBadge(cv, x0, v.route, v.routeColor);
-    drawText(cv, cell + (CLOCK_MAX_W - textWidth(v.clock, 2)) / 2, 1, v.clock, C_CLOCK, 2);
+    drawClock(cv, cell + (CLOCK_MAX_W - textWidth(v.clock, 2)) / 2, 1, v.clock, 2);
   } else {
-    drawCentered(cv, 1, v.clock, C_CLOCK, 2);
+    drawClock(cv, (PANEL_W - textWidth(v.clock, 2)) / 2, 1, v.clock, 2);
   }
 
   // Dividers
+  cv.section = SEC_DIVIDERS;
   for (int x = 0; x < PANEL_W; x++) px(cv, x, 12, C_LINE);
   for (int y = 13; y < PANEL_H; y++) px(cv, 44, y, C_LINE);
 
   // Bottom left (44 x 19): big number + small label, centered as a group.
   int gw = textWidth(v.big, 3) + 4 + textWidth(v.unit, 1);
   int gx = (44 - gw) / 2;
+  cv.section = SEC_BIG;
   drawText(cv, gx, 15, v.big, v.bigColor, 3);
+  cv.section = SEC_UNIT;
   drawText(cv, gx + textWidth(v.big, 3) + 4, 25, v.unit, C_LABEL, 1);
 
   // Bottom right (19 x 19): chevron + the bus after next.
+  cv.section = SEC_CHEVRON;
   for (int r = 0; r < 5; r++)
     for (int c = 0; c < 7; c++)
       if (CHEVRON[r] & (0x40 >> c)) px(cv, 51 + c, 16 + r, v.chevColor);
+  cv.section = SEC_NEXT;
   drawText(cv, 45 + (19 - textWidth(v.next, 1)) / 2, 24, v.next, v.nextColor, 1);
+  cv.section = SEC_NONE;
 }
 
 // ------------------------------------------------------------------ other screens
@@ -223,15 +251,84 @@ static inline void drawFitted(Canvas& cv, int y, const char* s, uint16_t c) {
 //   BUSCLOCK       (network name, large when it fits)
 //   192.168.4.1    (small; too long for large text)
 static inline void drawSetupScreen(Canvas& cv, const char* ssid, const char* ip) {
+  cv.section = SEC_LINE1;
   drawCentered(cv, 2, "JOIN WIFI", C_AMBER, 1);
+  cv.section = SEC_LINE2;
   drawFitted(cv, 10, ssid, C_CLOCK);
+  cv.section = SEC_LINE3;
   drawCentered(cv, 25, ip, C_NEXT, 1);
+  cv.section = SEC_NONE;
 }
 
 // One line centered, or two lines when b is given. Lines of up to 8
 // characters are drawn at double size.
 static inline void drawMessage(Canvas& cv, const char* a, const char* b) {
-  if (!b) { drawFitted(cv, 11, a, C_CLOCK); return; }
-  drawFitted(cv, 4, a, C_CLOCK);
-  drawFitted(cv, 18, b, C_NEXT);
+  cv.section = SEC_LINE1;
+  if (b) {
+    drawFitted(cv, 4, a, C_CLOCK);
+    cv.section = SEC_LINE2;
+    drawFitted(cv, 18, b, C_NEXT);
+  } else {
+    drawFitted(cv, 11, a, C_CLOCK);
+  }
+  cv.section = SEC_NONE;
+}
+
+// ------------------------------------------------------------------ fades
+// One whole screen, drawn off-panel so it can be compared with the last one.
+// Each pixel remembers which section drew it.
+struct Frame : Canvas {
+  uint16_t px[PANEL_H][PANEL_W];
+  uint8_t sec[PANEL_H][PANEL_W];
+  Frame() { clear(); }
+  void clear() { memset(px, 0, sizeof px); memset(sec, 0, sizeof sec); section = SEC_NONE; }
+  void set(int x, int y, uint16_t c) override { px[y][x] = c; sec[y][x] = section; }
+  bool sameAs(const Frame& o) const { return memcmp(px, o.px, sizeof px) == 0; }
+};
+
+// Color c at k/256 of its brightness.
+static inline uint16_t dim565(uint16_t c, uint32_t k) {
+  if (k >= 256) return c;
+  uint16_t r = (uint16_t)((((c >> 11) & 0x1F) * k) >> 8);
+  uint16_t g = (uint16_t)((((c >> 5) & 0x3F) * k) >> 8);
+  uint16_t b = (uint16_t)(((c & 0x1F) * k) >> 8);
+  return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
+// A pixel t ms into a fade lasting `total` ms. Pixels in a changed section
+// fade: the old color out over the first half, then the new one in. Others
+// stay as they are. Brightness follows a square curve, which looks even to the eye.
+static inline uint16_t fadePixel(uint16_t from, uint16_t to, bool changed, uint32_t t, uint32_t total) {
+  if (!changed || t >= total) return to;
+  uint32_t half = total / 2;
+  if (t < half) {
+    uint32_t p = 256 - t * 256 / half;
+    return dim565(from, p * p / 256);
+  }
+  uint32_t p = (t - half) * 256 / (total - half);
+  return dim565(to, p * p / 256);
+}
+
+// Which sections differ anywhere between two frames. Unmarked background
+// (SEC_NONE) never counts, so it can't make the whole screen fade.
+static inline void changedSections(const Frame& a, const Frame& b, bool out[SEC_COUNT]) {
+  memset(out, 0, SEC_COUNT * sizeof(bool));
+  for (int y = 0; y < PANEL_H; y++)
+    for (int x = 0; x < PANEL_W; x++)
+      if (a.px[y][x] != b.px[y][x] || a.sec[y][x] != b.sec[y][x]) {
+        if (a.sec[y][x] < SEC_COUNT) out[a.sec[y][x]] = true;
+        if (b.sec[y][x] < SEC_COUNT) out[b.sec[y][x]] = true;
+      }
+  out[SEC_NONE] = false;
+}
+
+// Draw the fade from `from` to `to`, t ms in, onto cv.
+static inline void drawFade(Canvas& cv, const Frame& from, const Frame& to, uint32_t t, uint32_t total) {
+  bool changed[SEC_COUNT];
+  changedSections(from, to, changed);
+  for (int y = 0; y < PANEL_H; y++)
+    for (int x = 0; x < PANEL_W; x++) {
+      bool c = from.px[y][x] != to.px[y][x] || changed[from.sec[y][x]] || changed[to.sec[y][x]];
+      cv.set(x, y, fadePixel(from.px[y][x], to.px[y][x], c, t, total));
+    }
 }
