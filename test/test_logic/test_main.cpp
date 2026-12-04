@@ -86,6 +86,36 @@ void test_night_disabled_when_equal() {
 
 // ------------------------------------------------------------------ chooseScreen
 // Connected, clock set, setup network closed: the normal state.
+void test_sleep_window() {  // 1 AM - 6 AM
+  TEST_ASSERT_FALSE(isAsleep(true, 0, 1, 6));
+  TEST_ASSERT_TRUE(isAsleep(true, 1, 1, 6));
+  TEST_ASSERT_TRUE(isAsleep(true, 5, 1, 6));
+  TEST_ASSERT_FALSE(isAsleep(true, 6, 1, 6));
+  TEST_ASSERT_FALSE(isAsleep(false, 3, 1, 6));   // turned off
+  TEST_ASSERT_FALSE(isAsleep(true, 3, 4, 4));    // start == end: never
+  TEST_ASSERT_TRUE(isAsleep(true, 23, 22, 7));   // wraps midnight
+  TEST_ASSERT_TRUE(isAsleep(true, 2, 22, 7));
+}
+
+void test_sleep_fetches_again_before_waking() {  // 1 AM - 6 AM
+  TEST_ASSERT_TRUE(sleepFetchAllowed(true, 0 * 60 + 59, 1, 6));    // awake
+  TEST_ASSERT_FALSE(sleepFetchAllowed(true, 1 * 60, 1, 6));        // asleep
+  TEST_ASSERT_FALSE(sleepFetchAllowed(true, 5 * 60 + 56, 1, 6));
+  TEST_ASSERT_TRUE(sleepFetchAllowed(true, 5 * 60 + 57, 1, 6));    // 3 min before waking
+  TEST_ASSERT_TRUE(sleepFetchAllowed(false, 3 * 60, 1, 6));
+  TEST_ASSERT_FALSE(sleepFetchAllowed(true, 23 * 60 + 58, 22, 7)); // wrapping: still asleep
+  TEST_ASSERT_TRUE(sleepFetchAllowed(true, 6 * 60 + 58, 22, 7));
+}
+
+void test_sleep_screen() {
+  ScreenInput s = {false, false, true, false, true, true, 0, 0, true};
+  TEST_ASSERT_EQUAL_INT(SCREEN_SLEEP, chooseScreen(s));
+  s.connected = false; s.offlineMs = 60000;     // dark even while Wi-Fi is down
+  TEST_ASSERT_EQUAL_INT(SCREEN_SLEEP, chooseScreen(s));
+  s.apActive = true; s.forceSetup = true;       // but setup always shows
+  TEST_ASSERT_EQUAL_INT(SCREEN_SETUP, chooseScreen(s));
+}
+
 static ScreenInput normal() {
   ScreenInput s = {false, false, true, false, true, true, 0, 0};
   return s;
@@ -152,6 +182,9 @@ int main() {
   RUN_TEST(test_night_wrapping_midnight);
   RUN_TEST(test_night_same_day);
   RUN_TEST(test_night_disabled_when_equal);
+  RUN_TEST(test_sleep_window);
+  RUN_TEST(test_sleep_fetches_again_before_waking);
+  RUN_TEST(test_sleep_screen);
   RUN_TEST(test_screen_normal);
   RUN_TEST(test_screen_setup_only_when_needed);
   RUN_TEST(test_screen_clock_not_set);

@@ -98,6 +98,10 @@ String cfgSsid, cfgPass;
 uint8_t cfgBri = 128, cfgNightBri = 20, cfgNightStart = 23, cfgNightEnd = 7, cfgDriver = 0;
 uint8_t cfgRotate = DEFAULT_ROTATE_S;   // seconds per bus when its stop name doesn't scroll
 uint8_t cfgScroll = SCROLL_DEFAULT;     // ticker speed, px per second
+bool cfgSleep = false;                  // panel dark (and no fetching) from cfgSleepStart to cfgSleepEnd
+uint8_t cfgSleepStart = 1, cfgSleepEnd = 6;
+volatile uint32_t peekUntil = 0;        // a short BOOT press wakes the panel until then
+bool panelDark = false;                 // the sleep screen is showing (redraw rarely)
 
 // Everything below marked "guarded" is shared between the fetch task and the
 // web server / display, and only touched inside portENTER_CRITICAL(&liveMux).
@@ -119,6 +123,7 @@ struct BusLive {
 } busLive[MAX_BUSES];
 char liveError[48] = "";           // last error talking to PVTA (guarded)
 bool timeValid();
+bool fetchAllowedNow();
 bool apActive = false, forceSetup = false, mdnsStarted = false, wasConnected = false;
 uint32_t staConnectedAt = 0, apStartedAt = 0, lastStaTry = 0, disconnectedSince = 0, bootPressedAt = 0, restartAt = 0;
 uint8_t appliedBri = 0;
@@ -288,7 +293,7 @@ void liveTask(void*) {
   bool attempted = false;
   for (;;) {
     bool allowed = !attempted || millis() - last >= wait;
-    if (allowed && WiFi.status() == WL_CONNECTED && timeValid()) {
+    if (allowed && WiFi.status() == WL_CONNECTED && timeValid() && fetchAllowedNow()) {
       bool needRoute[MAX_BUSES];
       int n;
       portENTER_CRITICAL(&liveMux);
@@ -416,11 +421,31 @@ void drawMainNow(time_t now) {
 
 bool timeValid() { return time(nullptr) > 1735689600; }  // after 2025-01-01
 
+bool peeking() { return peekUntil && (int32_t)(peekUntil - millis()) > 0; }
+
+// Inside the sleep window right now (and not woken with the BOOT button)?
+bool asleepNow() {
+  if (!cfgSleep || !timeValid() || peeking()) return false;
+  time_t now = time(nullptr);
+  struct tm lt;
+  localtime_r(&now, &lt);
+  return isAsleep(true, lt.tm_hour, cfgSleepStart, cfgSleepEnd);
+}
+
+// Fetch unless asleep; starts again a few minutes before waking.
+bool fetchAllowedNow() {
+  if (!cfgSleep || peeking()) return true;
+  time_t now = time(nullptr);
+  struct tm lt;
+  localtime_r(&now, &lt);
+  return sleepFetchAllowed(true, lt.tm_hour * 60 + lt.tm_min, cfgSleepStart, cfgSleepEnd);
+}
+
 void render() {
   bool connected = WiFi.status() == WL_CONNECTED;
   uint32_t ms = millis();
   ScreenInput si = {apActive, forceSetup, cfgSsid.length() > 0, apActive && WiFi.softAPgetStationNum() > 0,
-                    connected, timeValid(), connected ? 0 : ms - disconnectedSince, ms};
+                    connected, timeValid(), connected ? 0 : ms - disconnectedSince, ms, asleepNow()};
   uint8_t bri = cfgBri;
   if (si.timeValid) {
     time_t now = time(nullptr);
@@ -430,10 +455,13 @@ void render() {
   }
 
   panelCanvas.clear();
-  switch (chooseScreen(si)) {
+  ScreenKind screen = chooseScreen(si);
+  panelDark = screen == SCREEN_SLEEP;
+  switch (screen) {
     case SCREEN_SETUP:         drawSetupScreen(panelCanvas, AP_SSID, WiFi.softAPIP().toString().c_str()); break;
     case SCREEN_SETTING_CLOCK: drawMessage(panelCanvas, "SETTING", "CLOCK..."); break;
     case SCREEN_WIFI_OFFLINE:  drawMessage(panelCanvas, "WIFI", "OFFLINE"); break;
+    case SCREEN_SLEEP:         break;   // dark: everything fades out
     case SCREEN_MAIN:
       rotationStep(&rotation, frameMs, currentBusCount(), pageMs(rotation.index));
       panelCanvas.page = (uint8_t)(1 + shownBus());   // a new bus fades its parts even if they match
@@ -453,6 +481,9 @@ void loadConfig() {
   cfgPass = prefs.getString("pass", "");
   cfgRotate = prefs.getUChar("rotate", DEFAULT_ROTATE_S);
   cfgScroll = prefs.getUChar("scroll", SCROLL_DEFAULT);
+  cfgSleep = prefs.getBool("sleep", false);
+  cfgSleepStart = prefs.getUChar("sstart", 1);
+  cfgSleepEnd = prefs.getUChar("send", 6);
   cfgBri = prefs.getUChar("bri", 128);
   cfgNightBri = prefs.getUChar("nbri", 20);
   cfgNightStart = prefs.getUChar("nstart", 23);
@@ -477,6 +508,8 @@ void loadConfig() {
   prefs.end();
   if (cfgRotate < ROTATE_MIN_S || cfgRotate > ROTATE_MAX_S) cfgRotate = DEFAULT_ROTATE_S;
   if (cfgScroll < SCROLL_MIN || cfgScroll > SCROLL_MAX) cfgScroll = SCROLL_DEFAULT;
+  if (cfgSleepStart > 23) cfgSleepStart = 1;
+  if (cfgSleepEnd > 23) cfgSleepEnd = 6;
   applyBuses(list, n);
 }
 
@@ -501,6 +534,9 @@ void saveConfig() {
   prefs.putString("buses", busesJson());
   prefs.putUChar("rotate", cfgRotate);
   prefs.putUChar("scroll", cfgScroll);
+  prefs.putBool("sleep", cfgSleep);
+  prefs.putUChar("sstart", cfgSleepStart);
+  prefs.putUChar("send", cfgSleepEnd);
   prefs.putUChar("bri", cfgBri);
   prefs.putUChar("nbri", cfgNightBri);
   prefs.putUChar("nstart", cfgNightStart);
@@ -538,7 +574,8 @@ void handleConfig() {
   j += ",\"rotate\":" + String(cfgRotate) + ",\"rotateMin\":" + String(ROTATE_MIN_S) + ",\"rotateMax\":" + String(ROTATE_MAX_S);
   j += ",\"scroll\":" + String(cfgScroll) + ",\"scrollMin\":" + String(SCROLL_MIN) + ",\"scrollMax\":" + String(SCROLL_MAX);
   j += ",\"bri\":" + String(cfgBri) + ",\"nbri\":" + cfgNightBri;
-  j += ",\"nstart\":" + String(cfgNightStart) + ",\"nend\":" + cfgNightEnd + ",\"driver\":" + cfgDriver + "}";
+  j += ",\"nstart\":" + String(cfgNightStart) + ",\"nend\":" + cfgNightEnd + ",\"driver\":" + cfgDriver;
+  j += ",\"sleep\":" + String(cfgSleep ? "true" : "false") + ",\"sstart\":" + cfgSleepStart + ",\"send\":" + cfgSleepEnd + "}";
   server.send(200, "application/json", j);
 }
 
@@ -565,7 +602,8 @@ void handleStatus() {
   memcpy(snap, buses, sizeof(BusConfig) * n);
   memcpy(err, liveError, sizeof err);
   portEXIT_CRITICAL(&liveMux);
-  j += "\",\"showing\":" + String(shownBus()) + ",\"buses\":[";
+  j += "\",\"asleep\":" + String(asleepNow() ? "true" : "false");
+  j += ",\"showing\":" + String(shownBus()) + ",\"buses\":[";
   for (int i = 0; i < n; i++) {
     time_t dep[3], fetched = 0;
     int k = valid ? getDepartures(i, now, dep, 3, &fetched) : 0;
@@ -636,6 +674,9 @@ void handleSave() {
   }
   cfgRotate = argByte("rotate", cfgRotate, ROTATE_MIN_S, ROTATE_MAX_S);
   cfgScroll = argByte("scroll", cfgScroll, SCROLL_MIN, SCROLL_MAX);
+  cfgSleep = server.hasArg("sleep");   // checkbox: sent only when ticked
+  cfgSleepStart = argByte("sstart", cfgSleepStart, 0, 23);
+  cfgSleepEnd = argByte("send", cfgSleepEnd, 0, 23);
 
   cfgBri = argByte("bri", cfgBri, 1, 255);
   cfgNightBri = argByte("nbri", cfgNightBri, 1, 255);
@@ -731,10 +772,12 @@ void manageWifi() {
   }
 
   // BOOT button held for 3 s: open the setup network on demand.
+  // A short press (released before that) wakes a sleeping panel for a minute.
   if (digitalRead(BOOT_BUTTON) == LOW) {
     if (!bootPressedAt) bootPressedAt = ms ? ms : 1;
     else if (ms - bootPressedAt > 3000 && !forceSetup) { forceSetup = true; startAP(); }
   } else {
+    if (bootPressedAt && ms - bootPressedAt > 50 && ms - bootPressedAt <= 3000) peekUntil = (ms + SLEEP_PEEK_MS) | 1;
     bootPressedAt = 0;
   }
 }
@@ -812,7 +855,7 @@ void loop() {
   // doesn't pile up and make the ticker jump 2 px now and then. The ticker's
   // position comes from that scheduled time too, so each redraw moves it exactly 1 px.
   static uint32_t nextDraw = 0;
-  uint32_t step = scrollMsPerPx(cfgScroll);
+  uint32_t step = panelDark && !fading ? 500 : scrollMsPerPx(cfgScroll);   // asleep: nothing moves
   if ((int32_t)(millis() - nextDraw) >= 0) {
     frameMs = nextDraw;
     nextDraw += step;
