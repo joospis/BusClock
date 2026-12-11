@@ -10,7 +10,7 @@
 
 #define PANEL_W 64
 #define PANEL_H 32
-// Rows: clock 1-10, divider 12, countdown row 14-24, divider 26, ticker 27-31.
+// Rows: clock and weather 1-10, divider 12, countdown row 14-24, divider 26, ticker 27-31.
 #define MID_Y     14   // top of the countdown (tall digits, rows 14-24: level with the badge)
 #define BIG_H     11   // countdown digit height
 #define LEFT_PAD   1   // countdown row: space at the left edge
@@ -26,6 +26,11 @@
 #define SCROLL_MIN     10
 #define SCROLL_MAX    100
 #define BADGE_DARK 0x40 // badge colors whose brightest channel is below this can't show a cut-out
+#define WX_X      40   // with weather: the clock is centered left of this, the weather right of it
+#define WX_ICON    9   // weather icons are 9 x 9, rows 1-9
+#define WX_ICON_Y  1
+#define WX_GAP     2   // between the icon and the temperature
+#define WX_TEMP_Y  3   // small digits, level with the middle of the clock
 
 // Colors (from the mockup). LEDs look brighter than a screen; tweak to taste.
 #define RGB565(r, g, b) (uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3))
@@ -40,6 +45,14 @@ static const uint16_t C_DIM      = RGB565(0x77, 0x77, 0x77);
 static const uint16_t C_GREEN    = RGB565(0x33, 0xEE, 0x55);
 static const uint16_t C_AMBER    = RGB565(0xFF, 0xAA, 0x00);
 static const uint16_t C_RED      = RGB565(0xFF, 0x33, 0x33);
+// Weather icon colors
+static const uint16_t C_SUN      = RGB565(0xFF, 0xCC, 0x22);
+static const uint16_t C_MOON     = RGB565(0xDD, 0xDD, 0xAA);
+static const uint16_t C_CLOUD    = RGB565(0xBB, 0xBB, 0xBB);
+static const uint16_t C_STORM    = RGB565(0x66, 0x66, 0x66);
+static const uint16_t C_RAIN     = RGB565(0x33, 0x88, 0xFF);
+static const uint16_t C_SNOW     = RGB565(0xEE, 0xEE, 0xEE);
+static const uint16_t C_BOLT     = RGB565(0xFF, 0xDD, 0x00);
 
 // Anything that can light a pixel: the real panel, a test buffer, ...
 struct Canvas {
@@ -57,6 +70,7 @@ enum Section : uint8_t {
   SEC_CLOCK,                       // one per character: SEC_CLOCK + 0 .. + 4 ("12:59")
   SEC_BIG = SEC_CLOCK + 5, SEC_UNIT, SEC_CHEVRON, SEC_NEXT,
   SEC_LINE1, SEC_LINE2, SEC_LINE3,
+  SEC_WX_ICON, SEC_TEMP,           // weather, right of the clock
   SEC_TICKER,                      // scrolls every frame, so it never fades
   SEC_COUNT
 };
@@ -80,6 +94,34 @@ static const uint8_t FONT[][5] = {
   {5,5,2,2,2},{7,1,2,4,7}                                                  // Y Z
 };
 static const uint8_t CHEVRON[5] = {0x48, 0x24, 0x12, 0x24, 0x48};  // 7 px wide, ">>"
+
+// ------------------------------------------------------------------ weather icons (9x9)
+// One per kind of weather (see wxIcon in weather.h). Letters pick the color:
+// Y sun, M moon, W cloud, G storm cloud, B rain, S snow, L lightning.
+enum WxIcon : uint8_t {
+  WX_NONE = 0, WX_CLEAR, WX_CLEAR_NIGHT, WX_PARTLY, WX_PARTLY_NIGHT, WX_CLOUDY,
+  WX_FOG, WX_RAIN, WX_SNOW, WX_THUNDER, WX_COUNT
+};
+static const char* const WX_ICONS[WX_COUNT][WX_ICON] = {
+  {0},
+  {"....Y....", ".Y.....Y.", "...YYY...", "..YYYYY..", "Y.YYYYY.Y", "..YYYYY..", "...YYY...", ".Y.....Y.", "....Y...."},
+  {"...MMM...", ".MMM.....", ".MM......", "MMM......", "MMM......", "MMM......", ".MM......", ".MMM.....", "...MMM..."},
+  {"..Y......", "Y...Y....", "..YYY....", ".YYYYWW..", "YYYWWWWW.", "..WWWWWWW", ".WWWWWWWW", "WWWWWWWWW", "WWWWWWWWW"},
+  {"..MM.....", ".MM......", "MM.......", "MM...WW..", "MM.WWWWW.", ".MWWWWWWW", ".WWWWWWWW", "WWWWWWWWW", "WWWWWWWWW"},
+  {".........", ".........", "....WW...", "..WWWWWW.", ".WWWWWWW.", "WWWWWWWWW", "WWWWWWWWW", ".........", "........."},
+  {".........", "WWWWWW...", ".........", "..WWWWWWW", ".........", "WWWWWWW..", ".........", "...WWWWWW", "........."},
+  {"...WW....", ".WWWWWW..", "WWWWWWWW.", "WWWWWWWWW", ".........", ".B...B...", ".B...B...", "...B...B.", "...B...B."},
+  {"...WW....", ".WWWWWW..", "WWWWWWWW.", "WWWWWWWWW", ".........", ".S...S...", "...S...S.", ".S...S...", "...S...S."},
+  {"...GG....", ".GGGGGG..", "GGGGGGGG.", "GGGGLGGGG", "...LL....", "..LLLLL..", "....LL...", "....L....", "...L....."},
+};
+
+static inline uint16_t wxColor(char ch) {
+  switch (ch) {
+    case 'Y': return C_SUN;   case 'M': return C_MOON;  case 'W': return C_CLOUD;
+    case 'G': return C_STORM; case 'B': return C_RAIN;  case 'S': return C_SNOW;
+    case 'L': return C_BOLT;  default:  return 0;
+  }
+}
 
 static inline void px(Canvas& cv, int x, int y, uint16_t c) {
   if (x >= 0 && x < PANEL_W && y >= 0 && y < PANEL_H) cv.set(x, y, c);
@@ -160,6 +202,9 @@ struct MainInput {
   const char* stopName;   // for the ticker; null or "" for none (zero if left out)
   uint32_t scrollMs;      // time since this bus came on screen, for the ticker
   uint16_t msPerPx;       // ticker speed; 0 = SCROLL_DEFAULT
+  bool hasWeather;        // show the temperature and icon right of the clock
+  int temp;               // degrees, already rounded and in the chosen unit
+  uint8_t wxIcon;         // WX_* icon
 };
 
 // What the main screen shows (separate from drawing so it's easy to test).
@@ -170,6 +215,7 @@ struct MainView {
   char next[6]; uint16_t nextColor; uint16_t chevColor; // bottom right
   bool fresh;
   char ticker[TICKER_LEN]; int tickerX;  // bottom row, "" for none
+  char temp[6]; uint8_t wxIcon;          // top right, temp[0] == 0 for no weather
 };
 
 // Milliseconds per pixel of ticker movement at pxPerS pixels per second.
@@ -204,6 +250,21 @@ static inline int tickerX(int w, uint32_t ms, uint16_t msPerPx) {
   return PANEL_W - (int)((ms / msPerPx) % ((uint32_t)w + PANEL_W));
 }
 
+// Would a departure this many seconds away show as NO BUS (more than
+// MAX_HOURS away, rounded to the nearest hour like the HR display)?
+static inline bool beyondHours(long secs) {
+  return (secs / 60 + 30) / 60 > MAX_HOURS;
+}
+
+// Does this bus's screen say NO BUS: the bus tracker answered and lists
+// nothing in the next MAX_HOURS? (Not NO DATA: that's a connection problem.)
+// Used to hide such buses from the rotation, and to sleep when none are running.
+static inline bool showsNoBus(bool hasStop, time_t now, const time_t* dep, int n, time_t fetched, int maxAge) {
+  if (!hasStop || !fetched) return false;
+  if (n == 0) return now - fetched <= maxAge;
+  return beyondHours((long)(dep[0] - now));
+}
+
 static inline MainView mainView(const MainInput& in) {
   MainView v;
   snprintf(v.clock, sizeof v.clock, "%d:%02d", in.hour % 12 ? in.hour % 12 : 12, in.minute);
@@ -217,16 +278,14 @@ static inline MainView mainView(const MainInput& in) {
     strcpy(v.big, "--"); v.unit = ""; v.bigColor = C_DIM;       // waiting for the first response
   } else if (in.n == 0 && !v.fresh) {
     strcpy(v.big, "NO"); v.unit = "DATA"; v.bigColor = C_DIM;   // offline and cached buses have left
-  } else if (in.n == 0) {
+  } else if (in.n == 0 || beyondHours((long)(in.dep[0] - in.now))) {
     strcpy(v.big, "NO"); v.unit = "BUS"; v.bigColor = C_DIM;
   } else {
     long m = (long)(in.dep[0] - in.now) / 60;
     if (m < 100) {
       snprintf(v.big, sizeof v.big, "%ld", m); v.unit = "MIN"; v.bigColor = urgencyColor(m, in.walk);
     } else {
-      long h = (m + 30) / 60;
-      if (h > MAX_HOURS) { strcpy(v.big, "NO"); v.unit = "BUS"; v.bigColor = C_DIM; }
-      else { snprintf(v.big, sizeof v.big, "%ld", h); v.unit = "HR"; v.bigColor = C_GREEN; }
+      snprintf(v.big, sizeof v.big, "%ld", (m + 30) / 60); v.unit = "HR"; v.bigColor = C_GREEN;
     }
   }
 
@@ -235,17 +294,21 @@ static inline MainView mainView(const MainInput& in) {
   if (in.hasStop && in.n >= 2) {
     long m2 = (long)(in.dep[1] - in.now) / 60;
     if (m2 < 100) snprintf(v.next, sizeof v.next, "%ldM", m2);
-    else {
-      long h2 = (m2 + 30) / 60;
-      if (h2 > MAX_HOURS) strcpy(v.next, "--");
-      else snprintf(v.next, sizeof v.next, "%ldH", h2);
-    }
+    else if (beyondHours((long)(in.dep[1] - in.now))) strcpy(v.next, "--");
+    else snprintf(v.next, sizeof v.next, "%ldH", (m2 + 30) / 60);
   } else {
     strcpy(v.next, "--");
   }
 
   tickerText(v.ticker, sizeof v.ticker, in.hasStop, in.stopName);
   v.tickerX = tickerX(textWidth(v.ticker, 1), in.scrollMs, in.msPerPx);
+
+  v.temp[0] = 0;
+  v.wxIcon = WX_NONE;
+  if (in.hasWeather && in.temp > -100 && in.temp < 1000) {
+    snprintf(v.temp, sizeof v.temp, "%d", in.temp);
+    v.wxIcon = in.wxIcon < WX_COUNT ? in.wxIcon : WX_NONE;
+  }
   return v;
 }
 
@@ -275,9 +338,53 @@ static inline void drawBadge(Canvas& cv, int x0, int y0, const char* route, uint
   drawText(cv, x0 + (w - textWidth(route, 1)) / 2, y0 + (BADGE_H - 5) / 2, route, fg, 1);
 }
 
+// A weather icon with its top-left corner at (x0, y0).
+static inline void drawWxIcon(Canvas& cv, int x0, int y0, uint8_t icon) {
+  if (icon == WX_NONE || icon >= WX_COUNT) return;
+  for (int y = 0; y < WX_ICON; y++)
+    for (int x = 0; x < WX_ICON; x++) {
+      uint16_t c = wxColor(WX_ICONS[icon][y][x]);
+      if (c) px(cv, x0 + x, y0 + y, c);
+    }
+}
+
+// Width of the temperature with its degree sign (a 3x3 ring, 1 px after the digits).
+static inline int tempWidth(const char* t, bool degree) {
+  return textWidth(t, 1) + (degree ? 4 : 0);
+}
+
+// The top row's weather, centered between WX_X and the right edge:
+//   [icon] 38°
+// The degree sign is left off if it doesn't fit ("-10" or "100").
+static inline void drawWeather(Canvas& cv, const char* temp, uint8_t icon) {
+  int room = PANEL_W - WX_X;
+  int iconW = icon != WX_NONE ? WX_ICON + WX_GAP : 0;
+  bool degree = iconW + tempWidth(temp, true) <= room;
+  int w = iconW + tempWidth(temp, degree);
+  int x = WX_X + (room - w) / 2;
+  cv.section = SEC_WX_ICON;
+  drawWxIcon(cv, x, WX_ICON_Y, icon);
+  x += iconW;
+  cv.section = SEC_TEMP;
+  drawText(cv, x, WX_TEMP_Y, temp, C_CLOCK, 1);
+  if (degree) {
+    int dx = x + textWidth(temp, 1) + 1;
+    for (int r = 0; r < 3; r++)
+      for (int c = 0; c < 3; c++)
+        if (r != 1 || c != 1) px(cv, dx + c, WX_TEMP_Y + r, C_CLOCK);
+  }
+}
+
 static inline void drawMain(Canvas& cv, const MainView& v) {
-  // Top section: rows 0-11, the clock centered, 10 px tall with 1 px above and below.
-  drawClock(cv, (PANEL_W - textWidth(v.clock, 2)) / 2, 1, v.clock, 2);
+  // Top section: rows 0-11, the clock 10 px tall with 1 px above and below.
+  // Centered, or with weather, centered left of WX_X with the weather on the right.
+  int clockW = textWidth(v.clock, 2);
+  if (v.temp[0]) {
+    drawClock(cv, (WX_X - clockW) / 2, 1, v.clock, 2);
+    drawWeather(cv, v.temp, v.wxIcon);
+  } else {
+    drawClock(cv, (PANEL_W - clockW) / 2, 1, v.clock, 2);
+  }
 
   // Dividers
   cv.section = SEC_DIVIDERS;

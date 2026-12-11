@@ -90,6 +90,31 @@ void test_json_round_trip() {
   TEST_ASSERT_EQUAL_MEMORY(a, b, sizeof(BusConfig) * n);
 }
 
+void test_every_other_setting() {
+  BusConfig a[MAX_BUSES], b[MAX_BUSES];
+  const char* json = R"([{"route":1,"name":"1","color":"000000","stop":"1:N","everyOther":true},
+                         {"route":2,"name":"2","color":"000000","stop":"2:N"}])";
+  TEST_ASSERT_EQUAL_INT(2, parseBusList(json, a, MAX_BUSES));
+  TEST_ASSERT_TRUE(a[0].everyOther);
+  TEST_ASSERT_FALSE(a[1].everyOther);   // off unless set (older saves)
+  JsonDocument doc;
+  busListJson(a, 2, doc);
+  std::string out;
+  serializeJson(doc, out);
+  TEST_ASSERT_EQUAL_INT(2, parseBusList(out.c_str(), b, MAX_BUSES));
+  TEST_ASSERT_TRUE(b[0].everyOther);
+  TEST_ASSERT_FALSE(b[1].everyOther);
+  TEST_ASSERT_EQUAL_INT(0, everyOtherBus(b, 2));
+  TEST_ASSERT_EQUAL_INT(-1, everyOtherBus(b + 1, 1));
+  // one bus at most: the first one marked
+  const char* two = R"([{"route":1,"name":"1","color":"000000","stop":"1:N"},
+                        {"route":2,"name":"2","color":"000000","stop":"2:N","everyOther":true},
+                        {"route":3,"name":"3","color":"000000","stop":"3:N","everyOther":true}])";
+  TEST_ASSERT_EQUAL_INT(3, parseBusList(two, a, MAX_BUSES));
+  TEST_ASSERT_EQUAL_INT(1, everyOtherBus(a, 3));
+  TEST_ASSERT_FALSE(a[2].everyOther);
+}
+
 // ------------------------------------------------------------------ rotation
 void test_rotation() {
   Rotation r = {0, 0};
@@ -126,6 +151,82 @@ void test_rotation_gives_each_bus_its_page_time() {
     uint32_t expect = 300000UL * page[i] / 27000;
     TEST_ASSERT_TRUE(shown[i] + page[i] >= expect && shown[i] <= expect + page[i]);
   }
+}
+
+// The screens shown, stepping one page at a time.
+static std::string screens(int count, int everyOther, int pages, const bool* hide = nullptr, Rotation r = {0, 0, -1}) {
+  std::string out;
+  uint32_t ms = 0;
+  rotationStep(&r, ms, count, 1000, hide, everyOther);   // settle (a hidden bus on screen moves at once)
+  out += (char)('A' + r.index);
+  for (int p = 1; p < pages; p++) {
+    ms += 1000;
+    rotationStep(&r, ms, count, 1000, hide, everyOther);
+    out += (char)('A' + r.index);
+  }
+  return out;
+}
+
+void test_every_other_screen() {
+  TEST_ASSERT_EQUAL_STRING("ABCDABCD", screens(4, -1, 8).c_str());
+  TEST_ASSERT_EQUAL_STRING("ABACADABAC", screens(4, 0, 10).c_str());   // A between each of the others
+  TEST_ASSERT_EQUAL_STRING("ACBCDCACBC", screens(4, 2, 10).c_str());   // C, wherever it is in the list
+  TEST_ASSERT_EQUAL_STRING("ABABAB", screens(2, 1, 6).c_str());        // two buses: same as usual
+  TEST_ASSERT_EQUAL_STRING("AAAA", screens(1, 0, 4).c_str());
+  TEST_ASSERT_EQUAL_STRING("ABCAB", screens(3, 7, 5).c_str());         // out of range: none
+}
+
+void test_every_other_screen_with_hidden_buses() {
+  bool hideB[4] = {false, true, false, false};
+  TEST_ASSERT_EQUAL_STRING("ACADACAD", screens(4, 0, 8, hideB).c_str());
+  bool hideA[4] = {true, false, false, false};   // the every-other bus itself has no bus
+  TEST_ASSERT_EQUAL_STRING("BCDBCD", screens(4, 0, 6, hideA).c_str());
+  bool onlyA[3] = {false, true, true};           // nothing else to show: A stays, ticker looping
+  Rotation r = {0, 0, -1};
+  TEST_ASSERT_FALSE(rotationStep(&r, 5000, 3, 1000, onlyA, 0));
+  TEST_ASSERT_EQUAL_INT(0, r.index);
+  TEST_ASSERT_EQUAL_UINT32(0, r.since);
+}
+
+void test_rotation_skips_hidden_buses() {
+  Rotation r = {0, 0};
+  bool hide[3] = {false, true, false};
+  TEST_ASSERT_FALSE(rotationStep(&r, 4999, 3, 5000, hide));
+  TEST_ASSERT_TRUE(rotationStep(&r, 5000, 3, 5000, hide));
+  TEST_ASSERT_EQUAL_INT(2, r.index);                     // 1 skipped
+  TEST_ASSERT_TRUE(rotationStep(&r, 10000, 3, 5000, hide));
+  TEST_ASSERT_EQUAL_INT(0, r.index);
+}
+
+void test_rotation_replaces_a_bus_hidden_on_screen() {
+  Rotation r = {1, 1000};
+  bool hide[3] = {false, true, false};
+  TEST_ASSERT_TRUE(rotationStep(&r, 1200, 3, 5000, hide));   // at once, not after its page
+  TEST_ASSERT_EQUAL_INT(2, r.index);
+  TEST_ASSERT_EQUAL_UINT32(1200, r.since);
+  hide[2] = true;
+  TEST_ASSERT_TRUE(rotationStep(&r, 1300, 3, 5000, hide));
+  TEST_ASSERT_EQUAL_INT(0, r.index);                         // wraps around
+}
+
+void test_rotation_with_one_bus_left_shown() {
+  Rotation r = {2, 0};
+  bool hide[3] = {true, true, false};
+  TEST_ASSERT_FALSE(rotationStep(&r, 5000, 3, 5000, hide));  // nothing to switch to
+  TEST_ASSERT_FALSE(rotationStep(&r, 50000, 3, 5000, hide));
+  TEST_ASSERT_EQUAL_INT(2, r.index);
+  TEST_ASSERT_EQUAL_UINT32(0, r.since);                      // its ticker keeps looping
+}
+
+void test_rotation_shows_all_when_all_hidden() {
+  Rotation r = {0, 0};
+  bool hide[3] = {true, true, true};
+  TEST_ASSERT_FALSE(rotationStep(&r, 4000, 3, 5000, hide));
+  TEST_ASSERT_TRUE(rotationStep(&r, 5000, 3, 5000, hide));
+  TEST_ASSERT_EQUAL_INT(1, r.index);
+  r.index = 5;
+  TEST_ASSERT_TRUE(rotationStep(&r, 6000, 2, 5000, hide));   // list got shorter
+  TEST_ASSERT_EQUAL_INT(0, r.index);
 }
 
 // ------------------------------------------------------------------ fetching
@@ -204,8 +305,15 @@ int main() {
   RUN_TEST(test_parse_clamps_and_truncates);
   RUN_TEST(test_parse_default_walk_and_max);
   RUN_TEST(test_json_round_trip);
+  RUN_TEST(test_every_other_setting);
   RUN_TEST(test_rotation);
   RUN_TEST(test_rotation_gives_each_bus_its_page_time);
+  RUN_TEST(test_every_other_screen);
+  RUN_TEST(test_every_other_screen_with_hidden_buses);
+  RUN_TEST(test_rotation_skips_hidden_buses);
+  RUN_TEST(test_rotation_replaces_a_bus_hidden_on_screen);
+  RUN_TEST(test_rotation_with_one_bus_left_shown);
+  RUN_TEST(test_rotation_shows_all_when_all_hidden);
   RUN_TEST(test_unique_stops);
   RUN_TEST(test_round_fetches_every_stop);
   RUN_TEST(test_round_adds_one_badge_at_most);
