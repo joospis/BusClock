@@ -41,7 +41,8 @@ test("departures skip completed, last-stop, past and duplicates; fall back to SD
 test("stops from the real response", () => {
   const stops = P.extractStops(ROUTE);
   assert.strictEqual(stops.length, 39);   // 41 route stops minus the last of each direction
-  assert.deepStrictEqual(stops[0], { id: 34, dir: "S", name: "Puffton Village Apts", toward: "Old Belchertown Road" });
+  assert.deepStrictEqual(stops[0], { id: 34, dir: "S", name: "Puffton Village Apts", toward: "Old Belchertown Road",
+    lat: 42.405875, lon: -72.532484 });   // for the weather
   assert.ok(stops.every((s) => s.name && (s.dir === "N" || s.dir === "S")));
   assert.ok(stops.filter((s) => s.dir === "N").every((s) => s.toward === "Puffton Village Apts"));
   assert.ok(!stops.some((s) => s.dir === "S" && s.name === "Old Belchertown Road"));
@@ -123,4 +124,61 @@ test("isNight matches the firmware", () => {
   assert.ok(!P.isNight(7, 23, 7));
   assert.ok(P.isNight(2, 1, 5));
   assert.ok(!P.isNight(3, 6, 6));
+});
+
+test("rotationStep skips hidden buses like buses.h", () => {
+  const r = { index: 0, since: 0 };
+  const hide = [false, true, false];
+  assert.strictEqual(P.rotationStep(r, 5000, 3, 5000, hide), true);
+  assert.strictEqual(r.index, 2);                                   // 1 skipped
+  const h = { index: 1, since: 1000 };
+  assert.strictEqual(P.rotationStep(h, 1200, 3, 5000, hide), true); // hidden on screen: replaced at once
+  assert.deepStrictEqual(h, { index: 2, since: 1200 });
+  const one = { index: 2, since: 0 };
+  assert.strictEqual(P.rotationStep(one, 50000, 3, 5000, [true, true, false]), false);
+  const all = { index: 0, since: 0 };
+  assert.strictEqual(P.rotationStep(all, 5000, 3, 5000, [true, true, true]), true);   // all hidden: none are
+  assert.strictEqual(all.index, 1);
+});
+
+test("every other screen matches buses.h", () => {
+  const screens = (count, everyOther, pages, hide) => {
+    const r = { index: 0, since: 0, lastOther: -1 };
+    let out = "";
+    for (let p = 0; p < pages; p++) {
+      P.rotationStep(r, p * 1000, count, 1000, hide, everyOther);
+      out += "ABCD"[r.index];
+    }
+    return out;
+  };
+  assert.strictEqual(screens(4, -1, 8), "ABCDABCD");
+  assert.strictEqual(screens(4, 0, 10), "ABACADABAC");
+  assert.strictEqual(screens(4, 2, 10), "ACBCDCACBC");
+  assert.strictEqual(screens(4, 0, 8, [false, true, false, false]), "ACADACAD");
+  assert.strictEqual(screens(4, 0, 6, [true, false, false, false]), "BCDBCD");
+});
+
+test("showsNoBus agrees with the screen", () => {
+  const now = 1795640000;
+  for (const dep of [[], [now + 600], [now + 9 * 3600 + 29 * 60], [now + 10 * 3600]])
+    for (const fetched of [now - 10, now - 900, 0]) {
+      const v = P.mainView({ hour: 1, minute: 0, now, dep, fetched, hasStop: true, walk: 4, maxAge: 180 });
+      assert.strictEqual(P.showsNoBus(true, now, dep, fetched, 180), v.big === "NO" && v.unit === "BUS");
+    }
+  assert.strictEqual(P.chooseScreen({ timeValid: true, connected: true, asleep: true }), "sleep");
+});
+
+test("weather matches weather.h", () => {
+  const w = P.extractWeather({ current: { temperature_2m: -3.4, weather_code: 71, is_day: 0 } });
+  assert.deepStrictEqual(w, { tempC: -3.4, code: 71, day: false });
+  assert.strictEqual(P.extractWeather({}), null);
+  assert.strictEqual(P.extractWeather({ current: { temperature_2m: null, weather_code: 3 } }), null);
+  assert.strictEqual(P.wxIcon(71, false), P.WX.SNOW);
+  assert.strictEqual(P.wxIcon(2, false), P.WX.PARTLY_NIGHT);
+  assert.strictEqual(P.wxIcon(42, true), P.WX.CLOUDY);
+  assert.strictEqual(P.wxDegrees(-3.4, false), 26);
+  assert.strictEqual(P.wxDegrees(2.5, true), 3);
+  assert.strictEqual(P.wxDegrees(-2.5, true), -3);   // like lroundf
+  assert.strictEqual(P.weatherUrl(42.405875, -72.532484),
+    "https://api.open-meteo.com/v1/forecast?latitude=42.4059&longitude=-72.5325&current=temperature_2m,weather_code,is_day");
 });

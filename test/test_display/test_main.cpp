@@ -320,6 +320,144 @@ void test_clock_centered_with_a_badge() {
     }
 }
 
+// ------------------------------------------------------------------ weather
+static MainInput withWeather(const time_t* d, int n, int temp, uint8_t icon) {
+  MainInput in = input(d, n);
+  in.hasWeather = true; in.temp = temp; in.wxIcon = icon;
+  return in;
+}
+
+// Lit columns in rows [y0, y1) from x0 rightward.
+static void litRange(const Buffer& b, int x0, int y0, int y1, int* minX, int* maxX) {
+  *minX = 99; *maxX = -1;
+  for (int y = y0; y < y1; y++)
+    for (int x = x0; x < PANEL_W; x++)
+      if (b.px[y][x]) { if (x < *minX) *minX = x; if (x > *maxX) *maxX = x; }
+}
+
+void test_weather_view() {
+  time_t d[1] = {NOW + 600};
+  MainView v = mainView(withWeather(d, 1, 38, WX_RAIN));
+  TEST_ASSERT_EQUAL_STRING("38", v.temp);
+  TEST_ASSERT_EQUAL_UINT8(WX_RAIN, v.wxIcon);
+  TEST_ASSERT_EQUAL_STRING("-12", mainView(withWeather(d, 1, -12, WX_SNOW)).temp);
+  MainInput off = withWeather(d, 1, 38, WX_RAIN);
+  off.hasWeather = false;
+  TEST_ASSERT_EQUAL_STRING("", mainView(off).temp);
+  TEST_ASSERT_EQUAL_STRING("", mainView(withWeather(d, 1, 1000, WX_CLEAR)).temp);   // nonsense: hidden
+  TEST_ASSERT_EQUAL_UINT8(WX_NONE, mainView(withWeather(d, 1, 5, 200)).wxIcon);     // unknown icon: none
+  TEST_ASSERT_EQUAL_STRING("", mainView(input(d, 1)).temp);   // left out: no weather
+}
+
+// With weather the clock moves left: centered in the WX_X columns left of the weather.
+void test_weather_moves_the_clock_left() {
+  time_t d[1] = {NOW + 600};
+  for (int h = 0; h < 24; h++) {
+    MainInput in = withWeather(d, 1, 72, WX_CLEAR);
+    in.hour = h; in.minute = 59;
+    MainView v = mainView(in);
+    Buffer b;
+    drawMain(b, v);
+    int minX, maxX;
+    colRange(b, C_CLOCK, 0, 12, &minX, &maxX);
+    TEST_ASSERT_EQUAL_INT((WX_X - textWidth(v.clock, 2)) / 2, minX);
+    TEST_ASSERT_TRUE(minX >= 1);
+    // the clock's own pixels stay left of the weather (the temperature is C_CLOCK too)
+    for (int y = 1; y < 11; y++)
+      for (int x = WX_X - 1; x < WX_X; x++) TEST_ASSERT_EQUAL_HEX16(0, b.px[y][x]);
+  }
+}
+
+void test_weather_icon_and_temperature() {
+  time_t d[1] = {NOW + 600};
+  Buffer b;
+  drawMain(b, mainView(withWeather(d, 1, 38, WX_CLEAR)));
+  // [9 px icon] 2 px [38: 7 px] 1 px [ring: 3 px] = 22 px, centered in 24: x 41-62
+  int minX, maxX;
+  litRange(b, WX_X, 0, 12, &minX, &maxX);
+  TEST_ASSERT_EQUAL_INT(41, minX);
+  TEST_ASSERT_EQUAL_INT(62, maxX);
+  TEST_ASSERT_EQUAL_HEX16(C_SUN, b.px[WX_ICON_Y + 4][41 + 4]);   // middle of the sun
+  TEST_ASSERT_EQUAL_HEX16(C_CLOCK, b.px[WX_TEMP_Y][52]);        // top of the 3
+  TEST_ASSERT_EQUAL_HEX16(C_CLOCK, b.px[WX_TEMP_Y][60]);        // degree ring
+  TEST_ASSERT_EQUAL_HEX16(0, b.px[WX_TEMP_Y + 1][61]);          // its hole
+  TEST_ASSERT_EQUAL_INT(0, b.lit(0, 0, PANEL_W, 1));            // nothing in row 0
+  TEST_ASSERT_EQUAL_INT(0, b.lit(WX_X, 10, PANEL_W, 12));       // or below the icon
+}
+
+void test_weather_too_wide_drops_the_degree_sign() {
+  time_t d[1] = {NOW + 600};
+  const int temps[] = {-10, 100, -40, 110};
+  for (int t : temps) {
+    Buffer b;
+    MainView v = mainView(withWeather(d, 1, t, WX_CLOUDY));
+    drawMain(b, v);
+    int minX, maxX;
+    litRange(b, WX_X, 0, 12, &minX, &maxX);
+    TEST_ASSERT_TRUE(minX >= WX_X);
+    TEST_ASSERT_TRUE(maxX < PANEL_W);
+    TEST_ASSERT_EQUAL_INT(WX_ICON + WX_GAP + textWidth(v.temp, 1), maxX - minX + 1);
+    TEST_ASSERT_EQUAL_INT(0, b.outOfRange);
+  }
+  // two characters still get one
+  Buffer b;
+  drawMain(b, mainView(withWeather(d, 1, -9, WX_CLOUDY)));
+  int minX, maxX;
+  litRange(b, WX_X, 0, 12, &minX, &maxX);
+  TEST_ASSERT_EQUAL_INT(WX_ICON + WX_GAP + textWidth("-9", 1) + 4, maxX - minX + 1);
+}
+
+void test_every_weather_icon_fits() {
+  time_t d[1] = {NOW + 600};
+  for (int icon = WX_CLEAR; icon < WX_COUNT; icon++) {
+    for (int y = 0; y < WX_ICON; y++) TEST_ASSERT_EQUAL_size_t(WX_ICON, strlen(WX_ICONS[icon][y]));
+    // vertically centered: as many empty rows above the drawing as below it
+    int top = 0, bottom = 0;
+    while (top < WX_ICON && strspn(WX_ICONS[icon][top], ".") == WX_ICON) top++;
+    while (bottom < WX_ICON && strspn(WX_ICONS[icon][WX_ICON - 1 - bottom], ".") == WX_ICON) bottom++;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(top, bottom, "weather icon not vertically centered");
+    Buffer b;
+    drawMain(b, mainView(withWeather(d, 1, 50, (uint8_t)icon)));
+    TEST_ASSERT_TRUE(b.lit(41, WX_ICON_Y, 41 + WX_ICON, WX_ICON_Y + WX_ICON) > 10);
+    TEST_ASSERT_EQUAL_INT(0, b.outOfRange);
+  }
+}
+
+void test_weather_fades_on_its_own() {
+  time_t d[1] = {NOW + 600};
+  Frame a, b;
+  drawMain(a, mainView(withWeather(d, 1, 38, WX_CLEAR)));
+  drawMain(b, mainView(withWeather(d, 1, 39, WX_CLEAR)));
+  bool changed[SEC_COUNT];
+  changedSections(a, b, changed);
+  TEST_ASSERT_TRUE(changed[SEC_TEMP]);
+  TEST_ASSERT_FALSE(changed[SEC_WX_ICON]);
+  TEST_ASSERT_FALSE(changed[SEC_BIG]);
+  for (int i = 0; i < 5; i++) TEST_ASSERT_FALSE(changed[SEC_CLOCK + i]);
+}
+
+void test_shows_no_bus() {
+  time_t far[1] = {NOW + 10 * 3600}, near[1] = {NOW + 600}, edge[1] = {NOW + 9 * 3600 + 29 * 60};
+  TEST_ASSERT_TRUE(showsNoBus(true, NOW, nullptr, 0, NOW - 10, 180));   // nothing listed
+  TEST_ASSERT_TRUE(showsNoBus(true, NOW, far, 1, NOW - 10, 180));       // more than 9 h away
+  TEST_ASSERT_TRUE(showsNoBus(true, NOW, far, 1, NOW - 900, 180));      // ... even on old data
+  TEST_ASSERT_FALSE(showsNoBus(true, NOW, edge, 1, NOW - 10, 180));     // shows 9 HR
+  TEST_ASSERT_FALSE(showsNoBus(true, NOW, near, 1, NOW - 10, 180));
+  TEST_ASSERT_FALSE(showsNoBus(true, NOW, nullptr, 0, NOW - 900, 180)); // NO DATA
+  TEST_ASSERT_FALSE(showsNoBus(true, NOW, nullptr, 0, 0, 180));         // waiting: --
+  TEST_ASSERT_FALSE(showsNoBus(false, NOW, nullptr, 0, NOW - 10, 180)); // NO STOP
+  // agrees with what the screen says
+  const time_t* lists[] = {nullptr, far, near, edge};
+  const time_t fetched[] = {NOW - 10, NOW - 900, 0};
+  for (int l = 0; l < 4; l++)
+    for (time_t f : fetched) {
+      MainInput in = input(lists[l], lists[l] ? 1 : 0, f);
+      MainView v = mainView(in);
+      bool noBus = strcmp(v.big, "NO") == 0 && strcmp(v.unit, "BUS") == 0;
+      TEST_ASSERT_EQUAL(noBus, showsNoBus(true, NOW, in.dep, in.n, f, 180));
+    }
+}
+
 // Columns inside [x0, x1) of the badge rows that contain an unlit pixel.
 static void holeRange(const Buffer& b, int x0, int x1, int* minX, int* maxX) {
   *minX = 99; *maxX = -1;
@@ -818,6 +956,13 @@ int main() {
   RUN_TEST(test_clock_centered_with_a_badge);
   RUN_TEST(test_no_badge_keeps_clock_centered);
   RUN_TEST(test_badge_name_truncated_to_four);
+  RUN_TEST(test_weather_view);
+  RUN_TEST(test_weather_moves_the_clock_left);
+  RUN_TEST(test_weather_icon_and_temperature);
+  RUN_TEST(test_weather_too_wide_drops_the_degree_sign);
+  RUN_TEST(test_every_weather_icon_fits);
+  RUN_TEST(test_weather_fades_on_its_own);
+  RUN_TEST(test_shows_no_bus);
   RUN_TEST(test_fit_scale);
   RUN_TEST(test_setup_screen);
   RUN_TEST(test_messages_are_large_when_they_fit);

@@ -3,7 +3,8 @@
 //
 // The setup page sends (and the clock stores) the list as JSON:
 //   [{"route":30030,"name":"30","color":"FBB033","stop":"34:S",
-//     "stopName":"Puffton Village Apts toward Old Belchertown Road","walk":4}, ...]
+//     "stopName":"Puffton Village Apts toward Old Belchertown Road","walk":4,
+//     "everyOther":false}, ...]
 #pragma once
 #include <ArduinoJson.h>
 #include <stdint.h>
@@ -25,15 +26,18 @@ struct BusConfig {
   char dir[DIR_LEN];                     // "S", "E", "UP", ...
   char stopName[STOP_NAME_LEN];          // for the status page
   uint8_t walk;                          // minutes to walk to the stop
+  bool everyOther;                       // on every other screen (at most one bus; see rotationStep)
 };
 
 // Read the JSON list. Entries missing a valid route, name, color or stop are
 // skipped; walk is clamped to 0..WALK_MAX_MIN and long names are cut short.
+// Only the first bus marked everyOther keeps the mark.
 // Returns how many buses were read, or -1 if the JSON isn't a list.
 static inline int parseBusList(const char* json, BusConfig* out, int maxOut) {
   JsonDocument doc;
   if (!json || deserializeJson(doc, json) || !doc.is<JsonArray>()) return -1;
   int n = 0;
+  bool everyOtherTaken = false;
   for (JsonObject o : doc.as<JsonArray>()) {
     if (n >= maxOut) break;
     BusConfig b;
@@ -48,6 +52,8 @@ static inline int parseBusList(const char* json, BusConfig* out, int maxOut) {
     live_copy(b.stopName, o["stopName"] | "", sizeof b.stopName);
     long walk = o["walk"] | 4L;
     b.walk = (uint8_t)(walk < 0 ? 0 : walk > WALK_MAX_MIN ? WALK_MAX_MIN : walk);
+    b.everyOther = !everyOtherTaken && (o["everyOther"] | false);
+    everyOtherTaken |= b.everyOther;
     out[n++] = b;
   }
   return n;
@@ -67,24 +73,68 @@ static inline void busListJson(const BusConfig* b, int n, JsonDocument& doc) {
     o["stop"] = stop;
     o["stopName"] = b[i].stopName;
     o["walk"] = b[i].walk;
+    o["everyOther"] = b[i].everyOther;
   }
 }
 
+// The bus marked to show on every other screen, or -1 for none.
+static inline int everyOtherBus(const BusConfig* b, int n) {
+  for (int i = 0; i < n; i++) if (b[i].everyOther) return i;
+  return -1;
+}
+
+// ------------------------------------------------------------------ rotation
 // Which bus is on screen, and since when. Each bus stays for its own page time
 // (one pass of its ticker), then the next one comes on. With one bus nothing
 // switches, so `since` stays put and its ticker just keeps looping.
+// lastOther is the last bus shown between turns of the every-other bus.
 struct Rotation {
   int index;
   uint32_t since;
+  int lastOther;
 };
 
 // Move on if the bus on screen has had pageMs. Returns true when it switched.
-static inline bool rotationStep(Rotation* r, uint32_t ms, int count, uint32_t pageMs) {
+//
+// hide (optional, one per bus) takes buses out of the rotation, such as those
+// with no bus coming; a hidden bus on screen is replaced at once. If every
+// bus is hidden, none is.
+//
+// everyOther (-1 for none) is a bus that comes back on every other screen,
+// with the others taking turns in between: with buses A, B, C and D every
+// other, the screens go D A D B D C D A ...
+static inline bool rotationStep(Rotation* r, uint32_t ms, int count, uint32_t pageMs,
+                                const bool* hide = nullptr, int everyOther = -1) {
+  bool anyShown = false;
+  for (int i = 0; hide && i < count; i++) anyShown |= !hide[i];
+  if (!anyShown) hide = nullptr;
+  auto shown = [&](int i) { return !hide || !hide[i]; };
+  bool fav = everyOther >= 0 && everyOther < count && shown(everyOther);
+  auto after = [&](int from, bool skipFav) {   // first shown bus after `from`, wrapping; -1 if none
+    for (int k = 1; k <= count; k++) {
+      int i = ((from % count + count) % count + k) % count;
+      if (shown(i) && !(skipFav && i == everyOther)) return i;
+    }
+    return -1;
+  };
+  auto following = [&](int cur) {              // the bus that comes on after cur
+    if (!fav) return after(cur, false);
+    if (cur != everyOther) { r->lastOther = cur; return everyOther; }
+    int o = after(r->lastOther, true);         // the next of the others
+    return o >= 0 ? o : cur;
+  };
   if (count <= 1) { r->index = 0; return false; }
-  if (r->index >= count) { r->index = 0; r->since = ms; return true; }   // list got shorter
+  if (r->index >= count || !shown(r->index)) {   // list got shorter, or this bus was hidden
+    int n = r->index >= count ? after(count - 1, false) : following(r->index);
+    r->index = n >= 0 ? n : 0;
+    r->since = ms;
+    return true;
+  }
   if (pageMs < 1000) pageMs = 1000;
   if (ms - r->since < pageMs) return false;
-  r->index = (r->index + 1) % count;
+  int n = following(r->index);
+  if (n < 0 || n == r->index) return false;   // the only bus shown: its ticker keeps looping
+  r->index = n;
   r->since = ms;
   return true;
 }

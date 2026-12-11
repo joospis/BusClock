@@ -6,6 +6,7 @@
   "use strict";
   const PANEL_W = 64, PANEL_H = 32, MID_Y = 14, BIG_H = 11, LEFT_PAD = 1, RIGHT_PAD = 1, ROW_GAP = 2, BADGE_H = 11, BADGE_Y = 14, BADGE_PAD = 3, MAX_HOURS = 9, BADGE_DARK = 0x40;
   const TICKER_Y = 27, TICKER_LEN = 112, SCROLL_DEFAULT = 40, SCROLL_MIN = 10, SCROLL_MAX = 100;
+  const WX_X = 40, WX_ICON = 9, WX_ICON_Y = 1, WX_GAP = 2, WX_TEMP_Y = 3;
   const idiv = (a, b) => Math.trunc(a / b);   // C integer division
 
   const RGB565 = (r, g, b) => (((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)) & 0xFFFF;
@@ -28,6 +29,13 @@
     GREEN: RGB565(0x33, 0xEE, 0x55),
     AMBER: RGB565(0xFF, 0xAA, 0x00),
     RED: RGB565(0xFF, 0x33, 0x33),
+    SUN: RGB565(0xFF, 0xCC, 0x22),
+    MOON: RGB565(0xDD, 0xDD, 0xAA),
+    CLOUD: RGB565(0xBB, 0xBB, 0xBB),
+    STORM: RGB565(0x66, 0x66, 0x66),
+    RAIN: RGB565(0x33, 0x88, 0xFF),
+    SNOW: RGB565(0xEE, 0xEE, 0xEE),
+    BOLT: RGB565(0xFF, 0xDD, 0x00),
   };
 
   // ---------------------------------------------------------------- font (3x5)
@@ -43,6 +51,22 @@
     [5,5,2,2,2],[7,1,2,4,7],
   ];
   const CHEVRON = [0x48, 0x24, 0x12, 0x24, 0x48];
+
+  // ---------------------------------------------------------------- weather icons (display.h)
+  const WX = { NONE: 0, CLEAR: 1, CLEAR_NIGHT: 2, PARTLY: 3, PARTLY_NIGHT: 4, CLOUDY: 5, FOG: 6, RAIN: 7, SNOW: 8, THUNDER: 9, COUNT: 10 };
+  const WX_ICONS = [
+    null,
+    ["....Y....", ".Y.....Y.", "...YYY...", "..YYYYY..", "Y.YYYYY.Y", "..YYYYY..", "...YYY...", ".Y.....Y.", "....Y...."],
+    ["...MMM...", ".MMM.....", ".MM......", "MMM......", "MMM......", "MMM......", ".MM......", ".MMM.....", "...MMM..."],
+    ["..Y......", "Y...Y....", "..YYY....", ".YYYYWW..", "YYYWWWWW.", "..WWWWWWW", ".WWWWWWWW", "WWWWWWWWW", "WWWWWWWWW"],
+    ["..MM.....", ".MM......", "MM.......", "MM...WW..", "MM.WWWWW.", ".MWWWWWWW", ".WWWWWWWW", "WWWWWWWWW", "WWWWWWWWW"],
+    [".........", ".........", "....WW...", "..WWWWWW.", ".WWWWWWW.", "WWWWWWWWW", "WWWWWWWWW", ".........", "........."],
+    [".........", "WWWWWW...", ".........", "..WWWWWWW", ".........", "WWWWWWW..", ".........", "...WWWWWW", "........."],
+    ["...WW....", ".WWWWWW..", "WWWWWWWW.", "WWWWWWWWW", ".........", ".B...B...", ".B...B...", "...B...B.", "...B...B."],
+    ["...WW....", ".WWWWWW..", "WWWWWWWW.", "WWWWWWWWW", ".........", ".S...S...", "...S...S.", ".S...S...", "...S...S."],
+    ["...GG....", ".GGGGGG..", "GGGGGGGG.", "GGGGLGGGG", "...LL....", "..LLLLL..", "....LL...", "....L....", "...L....."],
+  ];
+  const WX_COLORS = { Y: C.SUN, M: C.MOON, W: C.CLOUD, G: C.STORM, B: C.RAIN, S: C.SNOW, L: C.BOLT };
 
   // A 64x32 RGB565 framebuffer, 0 = off.
   class Frame {
@@ -101,7 +125,20 @@
     return C.GREEN;
   }
 
-  // in: {hour, minute, route, routeColor, now, dep: [epoch s...], fetched (0 = never), hasStop, walk, maxAge}
+  // display.h beyondHours: would a departure secs away show as NO BUS?
+  function beyondHours(secs) {
+    return idiv(idiv(secs, 60) + 30, 60) > MAX_HOURS;
+  }
+
+  // display.h showsNoBus: the screen says NO BUS (not NO DATA).
+  function showsNoBus(hasStop, now, dep, fetched, maxAge) {
+    if (!hasStop || !fetched) return false;
+    if (!dep.length) return now - fetched <= maxAge;
+    return beyondHours(dep[0] - now);
+  }
+
+  // in: {hour, minute, route, routeColor, now, dep: [epoch s...], fetched (0 = never), hasStop, walk, maxAge,
+  //      stopName, scrollMs, msPerPx, hasWeather, temp, wxIcon}
   // route is the badge text ("" for none); routeColor is RGB565.
   function mainView(inp) {
     const v = {};
@@ -115,29 +152,31 @@
     if (!inp.hasStop) { v.big = "NO"; v.unit = "STOP"; v.bigColor = C.DIM; }
     else if (!inp.fetched) { v.big = "--"; v.unit = ""; v.bigColor = C.DIM; }
     else if (n === 0 && !v.fresh) { v.big = "NO"; v.unit = "DATA"; v.bigColor = C.DIM; }
-    else if (n === 0) { v.big = "NO"; v.unit = "BUS"; v.bigColor = C.DIM; }
+    else if (n === 0 || beyondHours(inp.dep[0] - inp.now)) { v.big = "NO"; v.unit = "BUS"; v.bigColor = C.DIM; }
     else {
       const m = idiv(inp.dep[0] - inp.now, 60);
       if (m < 100) { v.big = String(m); v.unit = "MIN"; v.bigColor = urgencyColor(m, inp.walk); }
-      else {
-        const h = idiv(m + 30, 60);
-        if (h > MAX_HOURS) { v.big = "NO"; v.unit = "BUS"; v.bigColor = C.DIM; }
-        else { v.big = String(h); v.unit = "HR"; v.bigColor = C.GREEN; }
-      }
+      else { v.big = String(idiv(m + 30, 60)); v.unit = "HR"; v.bigColor = C.GREEN; }
     }
 
     v.nextColor = C.NEXT;
     v.chevColor = v.fresh ? C.CHEVRON : C.CHEV_OLD;
     if (inp.hasStop && n >= 2) {
       const m2 = idiv(inp.dep[1] - inp.now, 60);
-      const h2 = idiv(m2 + 30, 60);
-      v.next = m2 < 100 ? m2 + "M" : h2 > MAX_HOURS ? "--" : h2 + "H";
+      v.next = m2 < 100 ? m2 + "M" : beyondHours(inp.dep[1] - inp.now) ? "--" : idiv(m2 + 30, 60) + "H";
     } else {
       v.next = "--";
     }
 
     v.ticker = tickerText(inp.hasStop, inp.stopName);
     v.tickerX = tickerX(textWidth(v.ticker, 1), inp.scrollMs || 0, inp.msPerPx || 0);
+
+    v.temp = "";
+    v.wxIcon = WX.NONE;
+    if (inp.hasWeather && inp.temp > -100 && inp.temp < 1000) {
+      v.temp = String(inp.temp);
+      v.wxIcon = inp.wxIcon > 0 && inp.wxIcon < WX.COUNT ? inp.wxIcon : WX.NONE;
+    }
     return v;
   }
 
@@ -177,8 +216,44 @@
     drawText(cv, x0 + idiv(w - textWidth(route, 1), 2), y0 + idiv(BADGE_H - 5, 2), route, fg, 1);
   }
 
+  function drawWxIcon(cv, x0, y0, icon) {
+    if (!(icon > 0 && icon < WX.COUNT)) return;
+    for (let y = 0; y < WX_ICON; y++)
+      for (let x = 0; x < WX_ICON; x++) {
+        const c = WX_COLORS[WX_ICONS[icon][y][x]];
+        if (c) px(cv, x0 + x, y0 + y, c);
+      }
+  }
+
+  function tempWidth(t, degree) {
+    return textWidth(t, 1) + (degree ? 4 : 0);
+  }
+
+  // display.h drawWeather: [icon] 38°, centered right of WX_X; no degree sign if it doesn't fit.
+  function drawWeather(cv, temp, icon) {
+    const room = PANEL_W - WX_X;
+    const iconW = icon ? WX_ICON + WX_GAP : 0;
+    const degree = iconW + tempWidth(temp, true) <= room;
+    let x = WX_X + idiv(room - (iconW + tempWidth(temp, degree)), 2);
+    drawWxIcon(cv, x, WX_ICON_Y, icon);
+    x += iconW;
+    drawText(cv, x, WX_TEMP_Y, temp, C.CLOCK, 1);
+    if (degree) {
+      const dx = x + textWidth(temp, 1) + 1;
+      for (let r = 0; r < 3; r++)
+        for (let c = 0; c < 3; c++)
+          if (r !== 1 || c !== 1) px(cv, dx + c, WX_TEMP_Y + r, C.CLOCK);
+    }
+  }
+
   function drawMain(cv, v) {
-    drawCentered(cv, 1, v.clock, C.CLOCK, 2);
+    const clockW = textWidth(v.clock, 2);
+    if (v.temp) {
+      drawText(cv, idiv(WX_X - clockW, 2), 1, v.clock, C.CLOCK, 2);
+      drawWeather(cv, v.temp, v.wxIcon);
+    } else {
+      drawText(cv, idiv(PANEL_W - clockW, 2), 1, v.clock, C.CLOCK, 2);
+    }
     for (let x = 0; x < PANEL_W; x++) px(cv, x, 12, C.LINE);
     for (let y = 13; y < 26; y++) px(cv, 44, y, C.LINE);
     for (let x = 0; x < PANEL_W; x++) px(cv, x, 26, C.LINE);
@@ -242,10 +317,11 @@
 
   const OFFLINE_FLASH_MAIN_MS = 4000, OFFLINE_FLASH_OFFLINE_MS = 2000, OFFLINE_FLASH_GRACE_MS = 10000;
 
-  // s: {apActive, forceSetup, hasSavedWifi, setupClient, connected, timeValid, offlineMs, ms}
-  // Returns "main" | "setup" | "settingClock" | "wifiOffline", like chooseScreen() in logic.h.
+  // s: {apActive, forceSetup, hasSavedWifi, setupClient, connected, timeValid, offlineMs, ms, asleep}
+  // Returns "main" | "setup" | "settingClock" | "wifiOffline" | "sleep", like chooseScreen() in logic.h.
   function chooseScreen(s) {
     if (s.apActive && (!s.hasSavedWifi || s.forceSetup || s.setupClient)) return "setup";
+    if (s.asleep) return "sleep";
     if (!s.timeValid) return s.connected ? "settingClock" : "wifiOffline";
     if (!s.connected && s.offlineMs >= OFFLINE_FLASH_GRACE_MS &&
         s.ms % (OFFLINE_FLASH_MAIN_MS + OFFLINE_FLASH_OFFLINE_MS) >= OFFLINE_FLASH_MAIN_MS)
@@ -253,16 +329,70 @@
     return "main";
   }
 
-  // buses.h rotationIndex: which bus is on screen at time ms, `seconds` each in turn
-  // r = {index, since}; same as rotationStep in buses.h
-  function rotationStep(r, ms, count, pageMs) {
+  // r = {index, since, lastOther}; same as rotationStep in buses.h. hide
+  // (optional) is one boolean per bus; hidden buses are skipped unless every
+  // bus is hidden. everyOther (-1 for none) comes back on every other screen.
+  function rotationStep(r, ms, count, pageMs, hide, everyOther = -1) {
+    if (hide && !hide.slice(0, count).some((h) => !h)) hide = null;
+    const shown = (i) => !hide || !hide[i];
+    const fav = everyOther >= 0 && everyOther < count && shown(everyOther);
+    const after = (from, skipFav) => {
+      for (let k = 1; k <= count; k++) {
+        const i = ((((from % count) + count) % count) + k) % count;
+        if (shown(i) && !(skipFav && i === everyOther)) return i;
+      }
+      return -1;
+    };
+    const following = (cur) => {
+      if (!fav) return after(cur, false);
+      if (cur !== everyOther) { r.lastOther = cur; return everyOther; }
+      const o = after(r.lastOther ?? -1, true);
+      return o >= 0 ? o : cur;
+    };
     if (count <= 1) { r.index = 0; return false; }
-    if (r.index >= count) { r.index = 0; r.since = ms; return true; }
+    if (r.index >= count || !shown(r.index)) {
+      const n = r.index >= count ? after(count - 1, false) : following(r.index);
+      r.index = n >= 0 ? n : 0;
+      r.since = ms;
+      return true;
+    }
     if (pageMs < 1000) pageMs = 1000;
     if (ms - r.since < pageMs) return false;
-    r.index = (r.index + 1) % count;
+    const n = following(r.index);
+    if (n < 0 || n === r.index) return false;
+    r.index = n;
     r.since = ms;
     return true;
+  }
+
+  // ---------------------------------------------------------------- weather.h
+  // WMO weather code -> icon
+  function wxIcon(code, day) {
+    if (code === 0 || code === 1) return day ? WX.CLEAR : WX.CLEAR_NIGHT;
+    if (code === 2) return day ? WX.PARTLY : WX.PARTLY_NIGHT;
+    if (code === 45 || code === 48) return WX.FOG;
+    if ([51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82].includes(code)) return WX.RAIN;
+    if ([71, 73, 75, 77, 85, 86].includes(code)) return WX.SNOW;
+    if ([95, 96, 99].includes(code)) return WX.THUNDER;
+    return WX.CLOUDY;
+  }
+
+  // Whole degrees, halves rounded away from zero like lroundf.
+  function wxDegrees(tempC, celsius) {
+    const t = celsius ? tempC : tempC * 9 / 5 + 32;
+    return Math.sign(t) * Math.round(Math.abs(t));
+  }
+
+  // Open-Meteo response -> {tempC, code, day} or null
+  function extractWeather(json) {
+    const c = json && json.current;
+    if (!c || typeof c.temperature_2m !== "number" || typeof c.weather_code !== "number") return null;
+    return { tempC: c.temperature_2m, code: c.weather_code, day: c.is_day !== 0 };
+  }
+
+  function weatherUrl(lat, lon) {
+    return "https://api.open-meteo.com/v1/forecast?latitude=" + lat.toFixed(4) + "&longitude=" + lon.toFixed(4) +
+      "&current=temperature_2m,weather_code,is_day";
   }
 
   // ---------------------------------------------------------------- live_parse.h
@@ -296,9 +426,10 @@
     return out.slice(0, maxOut);
   }
 
-  // RouteDetails response -> [{id, dir, name, toward}] in route order, minus each direction's last stop
+  // RouteDetails response -> [{id, dir, name, toward, lat, lon}] in route order, minus each direction's last stop
   function extractStops(json) {
     const names = new Map((json.Stops || []).map((s) => [s.StopId, s.Name || ""]));
+    const where = new Map((json.Stops || []).map((s) => [s.StopId, s]));
     const rs = (json.RouteStops || [])
       .filter((r) => /^[A-Z]{1,4}$/.test(r.Direction || ""))
       .sort((a, b) => a.SortOrder - b.SortOrder);
@@ -308,7 +439,8 @@
     rs.forEach((r, i) => (lastIdx[r.Direction] = i));
     return rs
       .filter((r, i) => i !== lastIdx[r.Direction] && names.get(r.StopId))
-      .map((r) => ({ id: r.StopId, dir: r.Direction, name: names.get(r.StopId).slice(0, 40), toward: toward[r.Direction] }));
+      .map((r) => ({ id: r.StopId, dir: r.Direction, name: names.get(r.StopId).slice(0, 40), toward: toward[r.Direction],
+        lat: where.get(r.StopId).Latitude, lon: where.get(r.StopId).Longitude }));
   }
 
   // RGB565 -> [r, g, b] 0-255
@@ -320,6 +452,7 @@
   const api = {
     PANEL_W, PANEL_H, C, Frame, dirMatches, RGB565, rgb565, parseHexColor, badgeWidth, badgeTextColor, textWidth, drawText, drawCentered, urgencyColor, mainView,
     drawMain, drawSetupScreen, drawMessage, fitScale, isNight, chooseScreen, rotationStep, tickerX, tickerText, tickerPassMs, scrollMsPerPx, parseDate, extractDepartures, extractStops, toRGB,
+    WX, beyondHours, showsNoBus, wxIcon, wxDegrees, extractWeather, weatherUrl,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.BusPanel = api;

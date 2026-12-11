@@ -27,6 +27,9 @@
   ESP32, so schedule changes show up on their own. If the tracker can't be
   reached, the clock keeps counting down to the departures it last received
   and dims the >> icon after 3 minutes so you can tell.
+
+  The temperature and weather icon next to the time come from Open-Meteo
+  (no account needed) every 15 minutes, for the location set on the setup page.
 */
 
 #include <Arduino.h>
@@ -45,6 +48,7 @@
 #include "logic.h"
 #include "display.h"
 #include "buses.h"
+#include "weather.h"
 
 // ------------------------------------------------------------------ settings
 #define AP_SSID      "BusClock"
@@ -70,6 +74,11 @@ static_assert(LIVE_INTERVAL_MS >= 30000UL, "Poll PVTA at most once per 30 second
 #define FADE_MS          400           // screen changes: 200 ms fade out, 200 ms fade in
 #define LIVE_MAX_AGE_S   180           // after this long without fresh data, dim the >> icon
 #define ROUTE_REFRESH_MS (24UL * 3600 * 1000)  // re-check the route's name and colors daily
+
+// Weather (Open-Meteo)
+#define WX_INTERVAL_MS (15UL * 60 * 1000)  // it updates current conditions every 15 minutes
+#define WX_RETRY_MS    (2UL * 60 * 1000)   // after a failed request
+#define WX_MAX_AGE_S   3600                // older than this, the weather is hidden
 
 // HUB75 wiring (ESP32 GPIO numbers). A 64x32 1/16-scan panel doesn't use the
 // E line.
@@ -98,6 +107,18 @@ String cfgSsid, cfgPass;
 uint8_t cfgBri = 128, cfgNightBri = 20, cfgNightStart = 23, cfgNightEnd = 7, cfgDriver = 0;
 uint8_t cfgRotate = DEFAULT_ROTATE_S;   // seconds per bus when its stop name doesn't scroll
 uint8_t cfgScroll = SCROLL_DEFAULT;     // ticker speed, px per second
+bool cfgSleep = false;                  // panel dark (and no fetching) from cfgSleepStart to cfgSleepEnd
+uint8_t cfgSleepStart = 1, cfgSleepEnd = 6;
+bool cfgHideNoBus = false;              // take buses showing NO BUS out of the rotation
+bool cfgSleepNoBus = false;             // panel dark while every bus shows NO BUS
+bool cfgWeather = true, cfgCelsius = false;   // temperature and icon next to the time
+float cfgLat = WX_DEFAULT_LAT, cfgLon = WX_DEFAULT_LON;   // where the weather is for
+bool cfgWxStop = true;                  // the setup page keeps the location at bus 1's stop
+volatile bool wxRefetch = true;         // fetch the weather as soon as allowed (location changed)
+volatile uint32_t peekUntil = 0;        // a short BOOT press wakes the panel until then
+bool panelDark = false;                 // the sleep screen is showing (redraw rarely)
+bool busNoBus[MAX_BUSES];               // which buses showed NO BUS at the last frame (for the status page)
+bool asleepNoBus = false;               // dark because no bus is coming
 
 // Everything below marked "guarded" is shared between the fetch task and the
 // web server / display, and only touched inside portENTER_CRITICAL(&liveMux).
@@ -118,7 +139,11 @@ struct BusLive {
   uint32_t routeLoadedAt;          // millis() of the last route refresh, 0 = never
 } busLive[MAX_BUSES];
 char liveError[48] = "";           // last error talking to PVTA (guarded)
+Weather wxNow;                     // latest weather (guarded)
+time_t wxFetchedAt = 0;            // when it arrived, 0 = never (guarded)
+char wxError[48] = "";             // last error talking to Open-Meteo (guarded)
 bool timeValid();
+bool fetchAllowedNow();
 bool apActive = false, forceSetup = false, mdnsStarted = false, wasConnected = false;
 uint32_t staConnectedAt = 0, apStartedAt = 0, lastStaTry = 0, disconnectedSince = 0, bootPressedAt = 0, restartAt = 0;
 uint8_t appliedBri = 0;
@@ -182,6 +207,14 @@ int currentBusCount() {
   return n;
 }
 
+// The bus shown on every other screen, or -1.
+int currentEveryOther() {
+  portENTER_CRITICAL(&liveMux);
+  int i = everyOtherBus(buses, busCount);
+  portEXIT_CRITICAL(&liveMux);
+  return i;
+}
+
 void setLiveError(const char* msg) {
   portENTER_CRITICAL(&liveMux);
   strncpy(liveError, msg, sizeof liveError - 1);
@@ -190,27 +223,52 @@ void setLiveError(const char* msg) {
   Serial.printf("Live data: %s\n", msg);
 }
 
-// GET LIVE_BASE + path and parse the JSON (through `filter`) into doc.
-bool fetchJson(const String& path, JsonDocument& filter, JsonDocument& doc) {
+// GET url and parse the JSON (through `filter`) into doc. On failure, err says why.
+bool getJson(const String& url, JsonDocument& filter, JsonDocument& doc, char* err, size_t errLen) {
   WiFiClientSecure client;
   client.setInsecure();   // public, read-only data; skips certificate checks
   HTTPClient http;
   http.useHTTP10(true);   // no chunked encoding, so we can parse straight from the stream
   http.setTimeout(10000);
-  if (!http.begin(client, String(LIVE_BASE) + path)) { setLiveError("connect failed"); return false; }
+  if (!http.begin(client, url)) { snprintf(err, errLen, "connect failed"); return false; }
   http.addHeader("Accept", "application/json");
   int code = http.GET();
   if (code != 200) {
-    char m[32];
-    snprintf(m, sizeof m, code < 0 ? "network error %d" : "HTTP %d", code);
-    setLiveError(m);
+    snprintf(err, errLen, code < 0 ? "network error %d" : "HTTP %d", code);
     http.end();
     return false;
   }
-  DeserializationError err = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
+  DeserializationError e = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
   http.end();
-  if (err) { setLiveError(err.c_str()); return false; }
+  if (e) { snprintf(err, errLen, "%s", e.c_str()); return false; }
   return true;
+}
+
+// GET LIVE_BASE + path from the bus tracker.
+bool fetchJson(const String& path, JsonDocument& filter, JsonDocument& doc) {
+  char err[48];
+  if (getJson(String(LIVE_BASE) + path, filter, doc, err, sizeof err)) return true;
+  setLiveError(err);
+  return false;
+}
+
+// Current weather for the saved location. Returns false on failure.
+bool fetchWeather() {
+  char url[200];
+  wx_url(url, sizeof url, cfgLat, cfgLon);
+  JsonDocument filter, doc;
+  wx_buildFilter(filter);
+  char err[48] = "";
+  Weather w;
+  bool ok = getJson(url, filter, doc, err, sizeof err);
+  if (ok && !wx_extract(doc, &w)) { ok = false; snprintf(err, sizeof err, "unexpected response"); }
+  portENTER_CRITICAL(&liveMux);
+  if (ok) { wxNow = w; wxFetchedAt = time(nullptr); }
+  memcpy(wxError, err, sizeof wxError);
+  portEXIT_CRITICAL(&liveMux);
+  if (ok) Serial.printf("Weather: %.1f C, code %d\n", w.tempC, w.code);
+  else Serial.printf("Weather: %s\n", err);
+  return ok;
 }
 
 // One request for a stop fills in every bus that waits there.
@@ -284,11 +342,20 @@ void fetchRoute(int i) {
 // request made, failed attempts included, so the average load stays the same.
 void liveTask(void*) {
   static BusConfig snap[MAX_BUSES];
-  uint32_t last = 0, wait = 0;
+  uint32_t last = 0, wait = 0, wxLast = 0, wxWait = 0;
   bool attempted = false;
   for (;;) {
+    // Weather: its own server and schedule, in this task so only one HTTPS
+    // request runs at a time.
+    if (cfgWeather && (wxRefetch || millis() - wxLast >= wxWait) &&
+        WiFi.status() == WL_CONNECTED && timeValid() && fetchAllowedNow()) {
+      wxRefetch = false;
+      wxLast = millis();
+      wxWait = fetchWeather() ? WX_INTERVAL_MS : WX_RETRY_MS;
+    }
+
     bool allowed = !attempted || millis() - last >= wait;
-    if (allowed && WiFi.status() == WL_CONNECTED && timeValid()) {
+    if (allowed && WiFi.status() == WL_CONNECTED && timeValid() && fetchAllowedNow()) {
       bool needRoute[MAX_BUSES];
       int n;
       portENTER_CRITICAL(&liveMux);
@@ -368,7 +435,7 @@ void presentNow() {
 
 // The bus on screen right now. Each stays for one pass of its ticker (or
 // cfgRotate seconds if its stop name fits without scrolling); see rotationStep.
-Rotation rotation = {0, 0};
+Rotation rotation = {0, 0, -1};
 uint32_t frameMs = 0;   // when the frame being drawn is due (see loop)
 int shownBus() { return rotation.index; }
 
@@ -407,20 +474,68 @@ void drawMainNow(time_t now) {
     walk = buses[i].walk;
   }
   portEXIT_CRITICAL(&liveMux);
+  Weather wx;
+  time_t wxAt;
+  portENTER_CRITICAL(&liveMux);
+  wx = wxNow;
+  wxAt = wxFetchedAt;
+  portEXIT_CRITICAL(&liveMux);
   MainInput in = {lt.tm_hour, lt.tm_min, route, bg, now, dep, n, fetched, hasBus, walk, LIVE_MAX_AGE_S};
   in.stopName = stopName;
   in.scrollMs = frameMs - rotation.since;
   in.msPerPx = scrollMsPerPx(cfgScroll);
+  in.hasWeather = cfgWeather && wxAt && now - wxAt <= WX_MAX_AGE_S;
+  in.temp = wx_degrees(wx.tempC, cfgCelsius);
+  in.wxIcon = wxIcon(wx.code, wx.day);
   drawMain(panelCanvas, mainView(in));
+}
+
+// Which buses show NO BUS right now (noBus[i]). True if every bus does
+// (and there is at least one).
+bool checkNoBus(bool* noBus) {
+  time_t now = time(nullptr);
+  int n = currentBusCount();
+  bool all = n > 0;
+  for (int i = 0; i < MAX_BUSES; i++) {
+    noBus[i] = false;
+    if (i >= n) continue;
+    time_t dep[1], fetched;
+    int k = getDepartures(i, now, dep, 1, &fetched);
+    noBus[i] = showsNoBus(true, now, dep, k, fetched, LIVE_MAX_AGE_S);
+    all = all && noBus[i];
+  }
+  return all;
 }
 
 bool timeValid() { return time(nullptr) > 1735689600; }  // after 2025-01-01
 
+bool peeking() { return peekUntil && (int32_t)(peekUntil - millis()) > 0; }
+
+// Inside the sleep window right now (and not woken with the BOOT button)?
+bool asleepNow() {
+  if (!cfgSleep || !timeValid() || peeking()) return false;
+  time_t now = time(nullptr);
+  struct tm lt;
+  localtime_r(&now, &lt);
+  return isAsleep(true, lt.tm_hour, cfgSleepStart, cfgSleepEnd);
+}
+
+// Fetch unless asleep; starts again a few minutes before waking.
+bool fetchAllowedNow() {
+  if (!cfgSleep || peeking()) return true;
+  time_t now = time(nullptr);
+  struct tm lt;
+  localtime_r(&now, &lt);
+  return sleepFetchAllowed(true, lt.tm_hour * 60 + lt.tm_min, cfgSleepStart, cfgSleepEnd);
+}
+
 void render() {
   bool connected = WiFi.status() == WL_CONNECTED;
   uint32_t ms = millis();
+  bool allNoBus = timeValid() && checkNoBus(busNoBus);
+  asleepNoBus = cfgSleepNoBus && allNoBus && !peeking();
   ScreenInput si = {apActive, forceSetup, cfgSsid.length() > 0, apActive && WiFi.softAPgetStationNum() > 0,
-                    connected, timeValid(), connected ? 0 : ms - disconnectedSince, ms};
+                    connected, timeValid(), connected ? 0 : ms - disconnectedSince, ms, asleepNow() || asleepNoBus};
   uint8_t bri = cfgBri;
   if (si.timeValid) {
     time_t now = time(nullptr);
@@ -430,12 +545,16 @@ void render() {
   }
 
   panelCanvas.clear();
-  switch (chooseScreen(si)) {
+  ScreenKind screen = chooseScreen(si);
+  panelDark = screen == SCREEN_SLEEP;
+  switch (screen) {
     case SCREEN_SETUP:         drawSetupScreen(panelCanvas, AP_SSID, WiFi.softAPIP().toString().c_str()); break;
     case SCREEN_SETTING_CLOCK: drawMessage(panelCanvas, "SETTING", "CLOCK..."); break;
     case SCREEN_WIFI_OFFLINE:  drawMessage(panelCanvas, "WIFI", "OFFLINE"); break;
+    case SCREEN_SLEEP:         break;   // dark: everything fades out
     case SCREEN_MAIN:
-      rotationStep(&rotation, frameMs, currentBusCount(), pageMs(rotation.index));
+      rotationStep(&rotation, frameMs, currentBusCount(), pageMs(rotation.index),
+                   cfgHideNoBus ? busNoBus : nullptr, currentEveryOther());
       panelCanvas.page = (uint8_t)(1 + shownBus());   // a new bus fades its parts even if they match
       drawMainNow(time(nullptr));
       break;
@@ -453,6 +572,16 @@ void loadConfig() {
   cfgPass = prefs.getString("pass", "");
   cfgRotate = prefs.getUChar("rotate", DEFAULT_ROTATE_S);
   cfgScroll = prefs.getUChar("scroll", SCROLL_DEFAULT);
+  cfgSleep = prefs.getBool("sleep", false);
+  cfgSleepStart = prefs.getUChar("sstart", 1);
+  cfgSleepEnd = prefs.getUChar("send", 6);
+  cfgHideNoBus = prefs.getBool("hidenb", false);
+  cfgSleepNoBus = prefs.getBool("sleepnb", false);
+  cfgWeather = prefs.getBool("wx", true);
+  cfgCelsius = prefs.getBool("wxc", false);
+  cfgWxStop = prefs.getBool("wxstop", true);
+  cfgLat = prefs.getFloat("lat", WX_DEFAULT_LAT);
+  cfgLon = prefs.getFloat("lon", WX_DEFAULT_LON);
   cfgBri = prefs.getUChar("bri", 128);
   cfgNightBri = prefs.getUChar("nbri", 20);
   cfgNightStart = prefs.getUChar("nstart", 23);
@@ -477,6 +606,9 @@ void loadConfig() {
   prefs.end();
   if (cfgRotate < ROTATE_MIN_S || cfgRotate > ROTATE_MAX_S) cfgRotate = DEFAULT_ROTATE_S;
   if (cfgScroll < SCROLL_MIN || cfgScroll > SCROLL_MAX) cfgScroll = SCROLL_DEFAULT;
+  if (cfgSleepStart > 23) cfgSleepStart = 1;
+  if (cfgSleepEnd > 23) cfgSleepEnd = 6;
+  if (!wx_validLocation(cfgLat, cfgLon)) { cfgLat = WX_DEFAULT_LAT; cfgLon = WX_DEFAULT_LON; }
   applyBuses(list, n);
 }
 
@@ -501,6 +633,16 @@ void saveConfig() {
   prefs.putString("buses", busesJson());
   prefs.putUChar("rotate", cfgRotate);
   prefs.putUChar("scroll", cfgScroll);
+  prefs.putBool("sleep", cfgSleep);
+  prefs.putUChar("sstart", cfgSleepStart);
+  prefs.putUChar("send", cfgSleepEnd);
+  prefs.putBool("hidenb", cfgHideNoBus);
+  prefs.putBool("sleepnb", cfgSleepNoBus);
+  prefs.putBool("wx", cfgWeather);
+  prefs.putBool("wxc", cfgCelsius);
+  prefs.putBool("wxstop", cfgWxStop);
+  prefs.putFloat("lat", cfgLat);
+  prefs.putFloat("lon", cfgLon);
   prefs.putUChar("bri", cfgBri);
   prefs.putUChar("nbri", cfgNightBri);
   prefs.putUChar("nstart", cfgNightStart);
@@ -538,7 +680,13 @@ void handleConfig() {
   j += ",\"rotate\":" + String(cfgRotate) + ",\"rotateMin\":" + String(ROTATE_MIN_S) + ",\"rotateMax\":" + String(ROTATE_MAX_S);
   j += ",\"scroll\":" + String(cfgScroll) + ",\"scrollMin\":" + String(SCROLL_MIN) + ",\"scrollMax\":" + String(SCROLL_MAX);
   j += ",\"bri\":" + String(cfgBri) + ",\"nbri\":" + cfgNightBri;
-  j += ",\"nstart\":" + String(cfgNightStart) + ",\"nend\":" + cfgNightEnd + ",\"driver\":" + cfgDriver + "}";
+  j += ",\"nstart\":" + String(cfgNightStart) + ",\"nend\":" + cfgNightEnd + ",\"driver\":" + cfgDriver;
+  j += ",\"sleep\":" + String(cfgSleep ? "true" : "false") + ",\"sstart\":" + cfgSleepStart + ",\"send\":" + cfgSleepEnd;
+  j += ",\"hideNoBus\":" + String(cfgHideNoBus ? "true" : "false");
+  j += ",\"sleepNoBus\":" + String(cfgSleepNoBus ? "true" : "false");
+  j += ",\"weather\":" + String(cfgWeather ? "true" : "false") + ",\"wxunit\":\"" + (cfgCelsius ? "c" : "f") + "\"";
+  j += ",\"wxloc\":\"" + String(cfgWxStop ? "stop" : "custom") + "\"";
+  j += ",\"lat\":" + String(cfgLat, 6) + ",\"lon\":" + String(cfgLon, 6) + "}";
   server.send(200, "application/json", j);
 }
 
@@ -559,13 +707,27 @@ void handleStatus() {
     j += b;
   }
   int n;
-  char err[48];
+  char err[48], wxErr[48];
+  Weather wx;
+  time_t wxAt;
   portENTER_CRITICAL(&liveMux);
   n = busCount;
   memcpy(snap, buses, sizeof(BusConfig) * n);
   memcpy(err, liveError, sizeof err);
+  memcpy(wxErr, wxError, sizeof wxErr);
+  wx = wxNow;
+  wxAt = wxFetchedAt;
   portEXIT_CRITICAL(&liveMux);
-  j += "\",\"showing\":" + String(shownBus()) + ",\"buses\":[";
+  j += "\",\"asleep\":\"" + String(asleepNow() ? "schedule" : asleepNoBus ? "nobus" : "") + "\"";
+  j += ",\"weather\":";
+  if (!cfgWeather) j += "null";
+  else {
+    j += "{\"age\":" + String(wxAt && valid ? (long)(now - wxAt) : -1L);
+    j += ",\"temp\":" + String(wx_degrees(wx.tempC, cfgCelsius)) + ",\"unit\":\"" + (cfgCelsius ? "C" : "F") + "\"";
+    j += ",\"desc\":\"" + String(wxName(wxIcon(wx.code, wx.day))) + "\",\"maxAge\":" + String(WX_MAX_AGE_S);
+    j += ",\"error\":\"" + jsonEscape(String(wxErr)) + "\"}";
+  }
+  j += ",\"showing\":" + String(shownBus()) + ",\"buses\":[";
   for (int i = 0; i < n; i++) {
     time_t dep[3], fetched = 0;
     int k = valid ? getDepartures(i, now, dep, 3, &fetched) : 0;
@@ -574,7 +736,9 @@ void handleStatus() {
     if (i) j += ',';
     j += "{\"route\":\"" + jsonEscape(snap[i].routeName) + "\",\"color\":\"" + hex6(snap[i].color) + "\"";
     j += ",\"stop\":\"" + jsonEscape(stopLabel(snap[i])) + "\",\"next\":[" + next + "]";
-    j += ",\"liveAge\":" + String(fetched ? (long)(now - fetched) : -1L) + "}";
+    j += ",\"liveAge\":" + String(fetched ? (long)(now - fetched) : -1L);
+    j += ",\"everyOther\":" + String(snap[i].everyOther ? "true" : "false");
+    j += ",\"hidden\":" + String(cfgHideNoBus && busNoBus[i] ? "true" : "false") + "}";
   }
   j += "],\"maxAge\":" + String(LIVE_MAX_AGE_S);
   j += ",\"liveError\":\"" + jsonEscape(String(err)) + "\"}";
@@ -636,6 +800,23 @@ void handleSave() {
   }
   cfgRotate = argByte("rotate", cfgRotate, ROTATE_MIN_S, ROTATE_MAX_S);
   cfgScroll = argByte("scroll", cfgScroll, SCROLL_MIN, SCROLL_MAX);
+  cfgSleep = server.hasArg("sleep");   // checkbox: sent only when ticked
+  cfgSleepStart = argByte("sstart", cfgSleepStart, 0, 23);
+  cfgSleepEnd = argByte("send", cfgSleepEnd, 0, 23);
+  cfgHideNoBus = server.hasArg("hideNoBus");     // checkboxes: sent only when ticked
+  cfgSleepNoBus = server.hasArg("sleepNoBus");
+  bool wasWeather = cfgWeather;
+  cfgWeather = server.hasArg("weather");
+  if (cfgWeather && !wasWeather) wxRefetch = true;   // just turned on: don't wait for the schedule
+  if (server.hasArg("wxunit")) cfgCelsius = server.arg("wxunit") == "c";
+  if (server.hasArg("wxloc")) cfgWxStop = server.arg("wxloc") != "custom";
+  if (server.hasArg("lat") && server.hasArg("lon")) {
+    float lat = server.arg("lat").toFloat(), lon = server.arg("lon").toFloat();
+    if (wx_validLocation(lat, lon) && (lat != cfgLat || lon != cfgLon)) {
+      cfgLat = lat; cfgLon = lon;
+      wxRefetch = true;   // new place: fetch its weather now
+    }
+  }
 
   cfgBri = argByte("bri", cfgBri, 1, 255);
   cfgNightBri = argByte("nbri", cfgNightBri, 1, 255);
@@ -731,10 +912,12 @@ void manageWifi() {
   }
 
   // BOOT button held for 3 s: open the setup network on demand.
+  // A short press (released before that) wakes a sleeping panel for a minute.
   if (digitalRead(BOOT_BUTTON) == LOW) {
     if (!bootPressedAt) bootPressedAt = ms ? ms : 1;
     else if (ms - bootPressedAt > 3000 && !forceSetup) { forceSetup = true; startAP(); }
   } else {
+    if (bootPressedAt && ms - bootPressedAt > 50 && ms - bootPressedAt <= 3000) peekUntil = (ms + SLEEP_PEEK_MS) | 1;
     bootPressedAt = 0;
   }
 }
@@ -812,7 +995,7 @@ void loop() {
   // doesn't pile up and make the ticker jump 2 px now and then. The ticker's
   // position comes from that scheduled time too, so each redraw moves it exactly 1 px.
   static uint32_t nextDraw = 0;
-  uint32_t step = scrollMsPerPx(cfgScroll);
+  uint32_t step = panelDark && !fading ? 500 : scrollMsPerPx(cfgScroll);   // asleep: nothing moves
   if ((int32_t)(millis() - nextDraw) >= 0) {
     frameMs = nextDraw;
     nextDraw += step;

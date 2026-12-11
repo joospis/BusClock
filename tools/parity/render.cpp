@@ -27,6 +27,14 @@ int main(int argc, char** argv) {
       MainInput in = {s["hour"] | 0, s["minute"] | 0, s["route"] | "", rgb565(bg),
                       now, deps.data(), (int)deps.size(), fetched, s["hasStop"] | true, s["walk"] | 4, 180,
                       s["stop"] | "", s["scrollMs"] | 0u};
+      if (!s["temp"].isNull()) {
+        static const char* const ICONS[WX_COUNT] = {"none", "clear", "clearNight", "partly", "partlyNight",
+                                                    "cloudy", "fog", "rain", "snow", "thunder"};
+        in.hasWeather = true;
+        in.temp = s["temp"].as<int>();
+        std::string icon = s["icon"] | "none";
+        for (int i = 0; i < WX_COUNT; i++) if (icon == ICONS[i]) in.wxIcon = (uint8_t)i;
+      }
       drawMain(fr, mainView(in));
     } else if (screen == "setup") {
       drawSetupScreen(fr, s["ssid"] | "", s["ip"] | "");
