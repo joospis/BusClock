@@ -170,12 +170,20 @@ static inline void drawCentered(Canvas& cv, int y, const char* s, uint16_t c, in
   drawText(cv, (PANEL_W - textWidth(s, k)) / 2, y, s, c, k);
 }
 
-// The clock with each character as its own section. Same pixels as drawText.
+// Width of the clock. Its colon is one font column wide, not three, so the gap
+// on each side of it is the same as between digits.
+static inline int clockWidth(const char* s, int k) {
+  return textWidth(s, k) - (strchr(s, ':') ? 2 * k : 0);
+}
+
+// The clock with each character as its own section, and the narrow colon.
 static inline void drawClock(Canvas& cv, int x, int y, const char* s, int k) {
   for (int i = 0; s[i] && i < 5; i++) {
     char one[2] = {s[i], 0};
+    bool colon = s[i] == ':';
     cv.section = (uint8_t)(SEC_CLOCK + i);
-    drawText(cv, x + 4 * k * i, y, one, C_CLOCK, k);
+    drawText(cv, colon ? x - k : x, y, one, C_CLOCK, k);   // skip the colon's blank left column
+    x += (colon ? 2 : 4) * k;
   }
 }
 
@@ -378,7 +386,7 @@ static inline void drawWeather(Canvas& cv, const char* temp, uint8_t icon) {
 static inline void drawMain(Canvas& cv, const MainView& v) {
   // Top section: rows 0-11, the clock 10 px tall with 1 px above and below.
   // Centered, or with weather, centered left of WX_X with the weather on the right.
-  int clockW = textWidth(v.clock, 2);
+  int clockW = clockWidth(v.clock, 2);
   if (v.temp[0]) {
     drawClock(cv, (WX_X - clockW) / 2, 1, v.clock, 2);
     drawWeather(cv, v.temp, v.wxIcon);
