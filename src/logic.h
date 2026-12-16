@@ -68,6 +68,14 @@ static inline bool isNight(int hour, int start, int end) {
   return hour >= start || hour < end;
 }
 
+// At boot, should a brightness above the safe level be lowered? Yes after a
+// brownout, or if it was still on trial when the clock stopped (the supply can
+// sag too far for the ESP32 to record a brownout). The clock's own restarts
+// after a settings change don't count.
+static inline bool dimAtBoot(bool brownout, bool selfRestart, bool trialPending) {
+  return brownout || (trialPending && !selfRestart);
+}
+
 // ------------------------------------------------------------------ sleep
 // The panel goes dark from startHour to endHour (wrapping midnight like the
 // night window); start == end means never. Fetching stops too, but starts again

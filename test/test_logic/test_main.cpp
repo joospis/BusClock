@@ -84,6 +84,14 @@ void test_night_disabled_when_equal() {
   for (int h = 0; h < 24; h++) TEST_ASSERT_FALSE(isNight(h, 6, 6));
 }
 
+void test_dim_at_boot() {
+  TEST_ASSERT_TRUE(dimAtBoot(true, false, false));    // brownout at a trusted brightness
+  TEST_ASSERT_TRUE(dimAtBoot(true, false, true));
+  TEST_ASSERT_TRUE(dimAtBoot(false, false, true));    // got stuck during the trial, then replugged
+  TEST_ASSERT_FALSE(dimAtBoot(false, false, false));  // ordinary power-up
+  TEST_ASSERT_FALSE(dimAtBoot(false, true, true));    // restarted itself after a settings change
+}
+
 // ------------------------------------------------------------------ chooseScreen
 // Connected, clock set, setup network closed: the normal state.
 void test_sleep_window() {  // 1 AM - 6 AM
@@ -182,6 +190,7 @@ int main() {
   RUN_TEST(test_night_wrapping_midnight);
   RUN_TEST(test_night_same_day);
   RUN_TEST(test_night_disabled_when_equal);
+  RUN_TEST(test_dim_at_boot);
   RUN_TEST(test_sleep_window);
   RUN_TEST(test_sleep_fetches_again_before_waking);
   RUN_TEST(test_sleep_screen);

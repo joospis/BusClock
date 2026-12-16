@@ -34,6 +34,7 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <esp_wifi.h>
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <ESPmDNS.h>
@@ -71,6 +72,9 @@
 #define LIVE_BASE        "https://bustracker.pvta.com/InfoPoint/rest/"
 #define LIVE_INTERVAL_MS 30000UL       // average time per request to PVTA
 static_assert(LIVE_INTERVAL_MS >= 30000UL, "Poll PVTA at most once per 30 seconds on average");
+#define WIFI_TX_QDBM     44            // Wi-Fi transmit power in 0.25 dBm steps: 11 dBm (the maximum is about 20)
+#define SAFE_BRI         20            // brightness (of 255) to fall back to when a brighter one stops the clock
+#define BRI_TRIAL_MS     (5UL * 60 * 1000)   // a brighter setting is trusted after running this long
 #define FADE_MS          400           // screen changes: 200 ms fade out, 200 ms fade in
 #define LIVE_MAX_AGE_S   180           // after this long without fresh data, dim the >> icon
 #define ROUTE_REFRESH_MS (24UL * 3600 * 1000)  // re-check the route's name and colors daily
@@ -147,6 +151,9 @@ bool fetchAllowedNow();
 bool apActive = false, forceSetup = false, mdnsStarted = false, wasConnected = false;
 uint32_t staConnectedAt = 0, apStartedAt = 0, lastStaTry = 0, disconnectedSince = 0, bootPressedAt = 0, restartAt = 0;
 uint8_t appliedBri = 0;
+bool briTrial = false;       // brightness is above SAFE_BRI and hasn't run for BRI_TRIAL_MS yet
+uint32_t briTrialMs = 0;     // how long it has run so far
+bool dimmedAtBoot = false;   // brightness was lowered during this boot
 
 
 // ------------------------------------------------------------------ departures
@@ -654,6 +661,39 @@ void saveConfig() {
 // ------------------------------------------------------------------ web page
 #include "web_page.h"
 
+// ------------------------------------------------------------------ brightness trial
+// On a long cord, a bright panel can pull the 5 V supply so low that the ESP32
+// stops and can't restart until it's unplugged. No code runs then, so instead a
+// saved flag marks any brightness above SAFE_BRI as on trial until it has run
+// for BRI_TRIAL_MS. Booting with the flag still set means the last run was cut short.
+
+// The brightest the panel gets with the current settings.
+uint8_t brightest() {
+  bool night = cfgNightStart != cfgNightEnd;
+  return night && cfgNightBri > cfgBri ? cfgNightBri : cfgBri;
+}
+
+// Start (or restart) the trial, or end it.
+void setBriTrial(bool on) {
+  briTrial = on;
+  briTrialMs = 0;
+  prefs.begin("busclock", false);
+  if (prefs.getBool("britrial", false) != on) prefs.putBool("britrial", on);
+  prefs.end();
+}
+
+// Count time at full brightness with Wi-Fi up; end the trial after enough of it.
+void runBriTrial() {
+  static uint32_t last = 0;
+  uint32_t ms = millis(), step = ms - last;
+  last = ms;
+  if (!briTrial || panelDark || appliedBri < brightest() || WiFi.status() != WL_CONNECTED) return;
+  briTrialMs += step;
+  if (briTrialMs < BRI_TRIAL_MS) return;
+  setBriTrial(false);
+  Serial.printf("Brightness %d works\n", brightest());
+}
+
 String jsonEscape(const String& s) {
   String o;
   o.reserve(s.length() + 8);
@@ -818,6 +858,7 @@ void handleSave() {
     }
   }
 
+  uint8_t wasBrightest = brightest();
   cfgBri = argByte("bri", cfgBri, 1, 255);
   cfgNightBri = argByte("nbri", cfgNightBri, 1, 255);
   cfgNightStart = argByte("nstart", cfgNightStart, 0, 23);
@@ -827,6 +868,8 @@ void handleSave() {
   cfgDriver = newDriver;
 
   saveConfig();
+  if (brightest() <= SAFE_BRI) setBriTrial(false);
+  else if (brightest() > wasBrightest) setBriTrial(true);
   appliedBri = 0;  // re-apply brightness on the next frame
 
   if (wifiChanged || driverChanged) {
@@ -859,9 +902,18 @@ void handleNotFound() {
 }
 
 // ------------------------------------------------------------------ wifi
+// Transmit below full power: at full power each burst can pull the 5 V supply
+// low enough on a long cord to reset the ESP32. Call after WiFi.mode(), which
+// starts the radio. Raise WIFI_TX_QDBM if the clock is far from the router.
+void limitTxPower() {
+  esp_err_t e = esp_wifi_set_max_tx_power(WIFI_TX_QDBM);
+  if (e != ESP_OK) Serial.printf("Couldn't set Wi-Fi power: %s\n", esp_err_to_name(e));
+}
+
 void startAP() {
   if (apActive) return;
   WiFi.mode(WIFI_AP_STA);
+  limitTxPower();
   WiFi.softAP(AP_SSID);   // open network: no password to type during setup
   delay(100);
   dns.setErrorReplyCode(DNSReplyCode::NoError);
@@ -943,11 +995,68 @@ void setupPanel() {
   panel->clearScreen();
 }
 
+// Why the ESP32 last reset, in characters the panel font has.
+const char* resetReason() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:  return "POWER ON";   // also a voltage dip too deep for the brownout detector
+    case ESP_RST_BROWNOUT: return "BROWNOUT";
+    case ESP_RST_SW:       return "RESTART";    // ESP.restart(), after a settings change
+    case ESP_RST_PANIC:    return "CRASH";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:      return "WATCHDOG";
+    default:               return "UNKNOWN";
+  }
+}
+
+// Scroll the reset reason across the panel once, in large text. Runs before
+// Wi-Fi starts, so it's readable even if joining Wi-Fi causes the next reset.
+// Skipped after the clock's own restarts.
+void showResetReason() {
+  Serial.printf("Last reset: %s\n", resetReason());
+  if (esp_reset_reason() == ESP_RST_SW) return;
+  char text[40];
+  snprintf(text, sizeof text, "LAST RESET: %s%s", resetReason(), dimmedAtBoot ? " - DIMMED" : "");
+  uint16_t msPerPx = scrollMsPerPx(SCROLL_DEFAULT);
+  int w = textWidth(text, 2);
+  for (int x = PANEL_W; x > -w; x--) {
+    panelCanvas.clear();
+    drawText(panelCanvas, x, 11, text, C_AMBER, 2);
+    presentNow();
+    delay(msPerPx);
+  }
+  panelCanvas.clear();
+  presentNow();
+}
+
+// At boot: lower the saved brightness if it looks like it stopped the clock
+// (see dimAtBoot), otherwise put it on trial again, since the clock may have
+// moved to a longer cord. Call before setupPanel().
+void checkBrightnessTrial() {
+  prefs.begin("busclock", true);
+  bool pending = prefs.getBool("britrial", false);
+  prefs.end();
+  esp_reset_reason_t why = esp_reset_reason();
+  if (brightest() > SAFE_BRI && dimAtBoot(why == ESP_RST_BROWNOUT, why == ESP_RST_SW, pending)) {
+    if (cfgBri > SAFE_BRI) cfgBri = SAFE_BRI;
+    if (cfgNightBri > SAFE_BRI) cfgNightBri = SAFE_BRI;
+    prefs.begin("busclock", false);
+    prefs.putUChar("bri", cfgBri);
+    prefs.putUChar("nbri", cfgNightBri);
+    prefs.end();
+    dimmedAtBoot = true;
+    Serial.printf("Brightness lowered to %d (night %d)\n", cfgBri, cfgNightBri);
+  }
+  setBriTrial(brightest() > SAFE_BRI);
+}
+
 void setup() {
   Serial.begin(115200);
   pinMode(BOOT_BUTTON, INPUT_PULLUP);
   loadConfig();
+  checkBrightnessTrial();
   setupPanel();
+  showResetReason();
 
   configTzTime(TZ_INFO, "pool.ntp.org", "time.nist.gov", "time.google.com");
 
@@ -963,6 +1072,7 @@ void setup() {
     startAP();
   } else {
     WiFi.mode(WIFI_STA);
+    limitTxPower();
     WiFi.setHostname(HOSTNAME);
     WiFi.setAutoReconnect(true);
     WiFi.begin(cfgSsid.c_str(), cfgPass.c_str());
@@ -987,6 +1097,7 @@ void loop() {
   if (apActive) dns.processNextRequest();
   server.handleClient();
   manageWifi();
+  runBriTrial();
 
   if (restartAt && (int32_t)(millis() - restartAt) > 0) ESP.restart();
 
