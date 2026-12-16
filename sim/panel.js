@@ -118,6 +118,19 @@
     drawText(cv, idiv(PANEL_W - textWidth(s, k), 2), y, s, c, k);
   }
 
+  // display.h clockWidth / drawClock: the colon is one font column wide
+  function clockWidth(s, k) {
+    return textWidth(s, k) - (s.includes(":") ? 2 * k : 0);
+  }
+
+  function drawClock(cv, x, y, s, k) {
+    for (const ch of s) {
+      const colon = ch === ":";
+      drawText(cv, colon ? x - k : x, y, ch, C.CLOCK, k);
+      x += (colon ? 2 : 4) * k;
+    }
+  }
+
   // ---------------------------------------------------------------- main screen
   function urgencyColor(mins, walk) {
     if (mins < walk) return C.RED;
@@ -247,12 +260,12 @@
   }
 
   function drawMain(cv, v) {
-    const clockW = textWidth(v.clock, 2);
+    const clockW = clockWidth(v.clock, 2);
     if (v.temp) {
-      drawText(cv, idiv(WX_X - clockW, 2), 1, v.clock, C.CLOCK, 2);
+      drawClock(cv, idiv(WX_X - clockW, 2), 1, v.clock, 2);
       drawWeather(cv, v.temp, v.wxIcon);
     } else {
-      drawText(cv, idiv(PANEL_W - clockW, 2), 1, v.clock, C.CLOCK, 2);
+      drawClock(cv, idiv(PANEL_W - clockW, 2), 1, v.clock, 2);
     }
     for (let x = 0; x < PANEL_W; x++) px(cv, x, 12, C.LINE);
     for (let y = 13; y < 26; y++) px(cv, 44, y, C.LINE);

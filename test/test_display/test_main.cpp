@@ -316,7 +316,7 @@ void test_clock_centered_with_a_badge() {
       drawMain(b, v);
       int minX, maxX;
       colRange(b, C_CLOCK, 0, 12, &minX, &maxX);
-      TEST_ASSERT_EQUAL_INT_MESSAGE((PANEL_W - textWidth(v.clock, 2)) / 2, minX, r);
+      TEST_ASSERT_EQUAL_INT_MESSAGE((PANEL_W - clockWidth(v.clock, 2)) / 2, minX, r);
     }
 }
 
@@ -360,7 +360,7 @@ void test_weather_moves_the_clock_left() {
     drawMain(b, v);
     int minX, maxX;
     colRange(b, C_CLOCK, 0, 12, &minX, &maxX);
-    TEST_ASSERT_EQUAL_INT((WX_X - textWidth(v.clock, 2)) / 2, minX);
+    TEST_ASSERT_EQUAL_INT((WX_X - clockWidth(v.clock, 2)) / 2, minX);
     TEST_ASSERT_TRUE(minX >= 1);
     // the clock's own pixels stay left of the weather (the temperature is C_CLOCK too)
     for (int y = 1; y < 11; y++)
@@ -533,9 +533,9 @@ void test_no_badge_keeps_clock_centered() {
   Buffer b;
   drawMain(b, mainView(in));
   int minX, maxX;
-  colRange(b, C_CLOCK, 0, 12, &minX, &maxX);    // "4:13" is 30 px: (64-30)/2 = 17
-  TEST_ASSERT_EQUAL_INT(17, minX);
-  TEST_ASSERT_EQUAL_INT(46, maxX);
+  colRange(b, C_CLOCK, 0, 12, &minX, &maxX);    // "4:13" is 26 px: (64-26)/2 = 19
+  TEST_ASSERT_EQUAL_INT(19, minX);
+  TEST_ASSERT_EQUAL_INT(44, maxX);
   in.route = "";
   Buffer e;
   drawMain(e, mainView(in));
@@ -913,12 +913,18 @@ void test_new_bus_fades_even_when_identical() {
   TEST_ASSERT_TRUE(a.sameAs(c));
 }
 
-void test_sections_do_not_change_pixels() {
-  // drawing the clock in sections lights exactly what one drawText would
+void test_clock_colon_is_narrow() {
+  // the digits are plain drawText; the colon is 2 px wide with 2 px on each side
   Buffer whole, parts;
-  drawText(whole, 3, 1, "12:59", C_CLOCK, 2);
+  drawText(whole, 3, 1, "12", C_CLOCK, 2);          // x 3-16
+  const int dotRows[] = {3, 4, 7, 8};
+  for (int y : dotRows)
+    for (int x = 19; x <= 20; x++) whole.set(x, y, C_CLOCK);
+  drawText(whole, 23, 1, "59", C_CLOCK, 2);         // x 23-36
   drawClock(parts, 3, 1, "12:59", 2);
   TEST_ASSERT_EQUAL_MEMORY(whole.px, parts.px, sizeof whole.px);
+  TEST_ASSERT_EQUAL_INT(34, clockWidth("12:59", 2));
+  TEST_ASSERT_EQUAL_INT(26, clockWidth("4:13", 2));
 }
 
 int main() {
@@ -975,6 +981,6 @@ int main() {
   RUN_TEST(test_clock_fades_digit_by_digit);
   RUN_TEST(test_countdown_fades_as_a_whole);
   RUN_TEST(test_new_bus_fades_even_when_identical);
-  RUN_TEST(test_sections_do_not_change_pixels);
+  RUN_TEST(test_clock_colon_is_narrow);
   return UNITY_END();
 }
